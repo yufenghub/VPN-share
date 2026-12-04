@@ -71,8 +71,8 @@ android {
 
         minSdk = 30
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.2.10-adb"
+        versionCode = 14
+        versionName = "1.2.11-adb"
         testInstrumentationRunner = "dev.shizzi.AdbRuntimeInstrumentation"
 
         buildConfigField("int", "SERVICE_BUILD_ID", "${sourceFingerprint(projectDir)}")
