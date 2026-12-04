@@ -3,25 +3,17 @@ package dev.shizzi
 import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
-import android.os.ParcelFileDescriptor
 import android.util.Log
 
-class TetherService : ITetherService.Stub {
-
-    private val context: Context
+class TetherService(private val context: Context) {
 
     private val shellContext: Context by lazy { asShellContext(context) }
-    private val runner: ProbeRunner by lazy { ProbeRunner(shellContext) }
     @Volatile
     private var activeSession: TetherSession? = null
     private val session: TetherSession by lazy { TetherSession(shellContext).also { activeSession = it } }
     private val compatibility: CompatibilityCheck by lazy { CompatibilityCheck(shellContext) }
 
-    @Suppress("unused")
-    constructor() : this(acquireSystemContext())
-
-    constructor(context: Context) {
-        this.context = context
+    init {
         liveInstance = this
     }
 
@@ -29,59 +21,25 @@ class TetherService : ITetherService.Stub {
         activeSession?.requestStop()
     }
 
-    override fun getContractVersion(): Int = CONTRACT_VERSION
+    fun getContractVersion(): Int = CONTRACT_VERSION
 
-    override fun start(logging: Boolean, vpnMode: String?): String {
+    fun start(logging: Boolean): String {
         SessionLog.setEnabled(logging)
         return runCatching { session.start(VpnMode.ALWAYS) }
             .getOrElse { failure -> sessionError("start", failure) }
     }
 
-    override fun stop(): String {
-        runCatching { runner.teardown() }
-            .onFailure { failure -> Log.w(TAG, "stop: probe teardown ${failure.message}") }
-
-        return runCatching { session.stop() }
+    fun stop(): String =
+        runCatching { session.stop() }
             .getOrElse { failure -> sessionError("stop", failure) }
-    }
 
-    override fun getStatus(): String =
+    fun getStatus(): String =
         runCatching { session.status() }
             .getOrElse { failure -> sessionError("getStatus", failure) }
 
-    override fun setLogging(enabled: Boolean) {
-        SessionLog.setEnabled(enabled)
-    }
-
-    override fun checkCompatibility(): String =
+    fun checkCompatibility(): String =
         runCatching { compatibility.run().toJson() }
             .getOrElse { failure -> errorReport("checkCompatibility", failure) }
-
-    override fun installTetheringApex(apex: ParcelFileDescriptor): String {
-        runCatching { apex.close() }
-        return StagingOutcome(isStaged = false, rawOutput = "ADB 模式不提供系统模块安装").toJson()
-    }
-
-    override fun rebootDevice(): String = "ADB 模式不提供重启操作"
-
-    override fun clearLog() {
-        runCatching { SessionLog.clear() }
-            .onFailure { failure -> Log.w(TAG, "clearLog: ${failure.message}") }
-    }
-
-    override fun runProbes(attemptTethering: Boolean, availabilityTimeoutMs: Int): String =
-        publish(
-            runCatching { runner.run(attemptTethering, availabilityTimeoutMs) }
-                .getOrElse { failure -> errorReport("runProbes", failure) },
-        )
-
-    private fun publish(report: String): String {
-        runCatching { java.io.File(REPORT_PATH).writeText(report) }
-            .onFailure { failure -> Log.w(TAG, "publish: ${failure.message}") }
-
-        Log.i(TAG, "report: $report")
-        return report
-    }
 
     private fun sessionError(operation: String, failure: Throwable): String {
         Log.e(TAG, "$operation failed", failure)
@@ -112,16 +70,7 @@ class TetherService : ITetherService.Stub {
         private const val TAG = "TetherService"
         private const val STACK_TRACE_CHARS = 4000
 
-        const val REPORT_PATH = "/data/local/tmp/shizzi-probe-report.json"
-
         private const val SHELL_PACKAGE = "com.android.shell"
-
-        @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
-        private fun acquireSystemContext(): Context {
-            val activityThread = Class.forName("android.app.ActivityThread")
-            val systemMain = activityThread.getMethod("systemMain").invoke(null)
-            return activityThread.getMethod("getSystemContext").invoke(systemMain) as Context
-        }
 
         private fun asShellContext(context: Context): Context {
             val rebased = runCatching { context.createPackageContext(SHELL_PACKAGE, 0) }

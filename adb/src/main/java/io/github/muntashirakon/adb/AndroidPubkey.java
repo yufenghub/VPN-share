@@ -6,7 +6,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 
-import org.bouncycastle.util.encoders.Base64;
+import java.util.Base64;
 
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
@@ -106,7 +106,7 @@ final class AndroidPubkey {
             throws InvalidKeyException {
         int pkeySize = 4 * (int) Math.ceil(ANDROID_PUBKEY_ENCODED_SIZE / 3.0);
         try (ByteArrayNoThrowOutputStream bos = new ByteArrayNoThrowOutputStream(pkeySize + name.length() + 2)) {
-            bos.write(Base64.encode(encode(publicKey)));
+            bos.write(Base64.getEncoder().encode(encode(publicKey)));
             bos.write(getUserInfo(name));
             return bos.toByteArray();
         }

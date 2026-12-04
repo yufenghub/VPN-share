@@ -1,8 +1,5 @@
 -keep class dev.shizzi.TetherService { *; }
 
--keep interface dev.shizzi.ITetherService { *; }
--keep class dev.shizzi.ITetherService$* { *; }
-
 -keep class dev.shizzi.adb.ShellBootstrap { public static void main(java.lang.String[]); }
 -keep class dev.shizzi.adb.ShellServerMain { public static void main(java.lang.String[]); }
 

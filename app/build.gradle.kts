@@ -54,8 +54,9 @@ val gomobileBind by tasks.registering(Exec::class) {
     commandLine(
         File(goBin, executable).absolutePath,
         "bind",
-        "-target=android/arm64,android/amd64",
+        "-target=android/arm64",
         "-androidapi", "24",
+        "-ldflags=-s -w",
         "-o", outputAar.get().asFile.absolutePath,
         ".",
     )
@@ -71,14 +72,14 @@ android {
 
         minSdk = 30
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.2.11-adb"
+        versionCode = 15
+        versionName = "1.2.12-adb"
         testInstrumentationRunner = "dev.shizzi.AdbRuntimeInstrumentation"
 
         buildConfigField("int", "SERVICE_BUILD_ID", "${sourceFingerprint(projectDir)}")
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -112,13 +113,16 @@ android {
 
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
 
-            if (keystoreProperties.getProperty("storeFile") != null) {
-                signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (keystoreProperties.getProperty("storeFile") != null) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
             }
         }
     }
@@ -134,7 +138,6 @@ android {
 
     buildFeatures {
         compose = true
-        aidl = true
         buildConfig = true
     }
 
@@ -164,20 +167,12 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
 
-    implementation("androidx.datastore:datastore-preferences:1.1.1")
-
     val composeBom = platform("androidx.compose:compose-bom:2025.11.00")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
 
-    implementation("androidx.compose.material:material-icons-extended")
-    implementation("com.materialkolor:material-color-utilities:2.1.1")
-    implementation("androidx.compose.ui:ui-tooling-preview")
-    debugImplementation("androidx.compose.ui:ui-tooling")
-
     implementation(project(":adb"))
-    implementation("org.bouncycastle:bcpkix-jdk15to18:1.81")
 
     implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
 

@@ -76,13 +76,10 @@ object ShellServerMain {
                 if (op == "stop" || op == "shutdown") service.requestStop()
                 val result = if (op == "ping") service.getContractVersion().toString() else synchronized(service) {
                     when (op) {
-                        "start" -> service.start(args.optBoolean("logging", true), "ALWAYS")
+                        "start" -> service.start(args.optBoolean("logging", true))
                         "stop" -> service.stop()
                         "status" -> service.getStatus()
                         "compatibility" -> service.checkCompatibility()
-                        "logging" -> { service.setLogging(args.optBoolean("enabled")); "" }
-                        "clearLog" -> { service.clearLog(); "" }
-                        "probes" -> service.runProbes(args.optBoolean("tether", false), 10000)
                         "shutdown" -> { val stopped = service.stop(); shutdown(); stopped }
                         else -> error("Operation")
                     }

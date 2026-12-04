@@ -100,14 +100,9 @@ class TetherClient {
             throw failure
         }
     }
-    suspend fun runProbes(attemptTethering: Boolean) = call("probes", JSONObject().put("tether", attemptTethering))
     suspend fun checkCompatibility() = parseCapabilities(call("compatibility"))
-    suspend fun installTetheringApex(path: String): StagingOutcome = error("ADB 模式不提供系统模块安装")
-    suspend fun rebootDevice(): String = error("ADB 模式不提供重启操作")
-    suspend fun start(logging: Boolean, vpnMode: VpnMode) = call("start", JSONObject().put("logging", logging))
-    fun setLogging(enabled: Boolean) { scope.launch { runCatching { call("logging", JSONObject().put("enabled", enabled)) } } }
+    suspend fun start(logging: Boolean = true) = call("start", JSONObject().put("logging", logging))
     suspend fun stop() = call("stop")
-    suspend fun clearLog(): String? = runCatching { call("clearLog") }.exceptionOrNull()?.message
     suspend fun releaseOrphanedDownstream(): String? = runCatching { call("stop") }.exceptionOrNull()?.message
     suspend fun status() = call("status")
     // Keep the shell helper available when the UI or foreground service restarts.

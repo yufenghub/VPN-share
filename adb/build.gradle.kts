@@ -5,7 +5,7 @@ android {
     ndkVersion = "28.2.13676358"
     defaultConfig {
         minSdk = 30
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
     testOptions.unitTests.all {
@@ -20,6 +20,5 @@ android {
 }
 dependencies {
     implementation("androidx.annotation:annotation:1.9.1")
-    api("org.bouncycastle:bcprov-jdk15to18:1.81")
     testImplementation("junit:junit:4.13.2")
 }

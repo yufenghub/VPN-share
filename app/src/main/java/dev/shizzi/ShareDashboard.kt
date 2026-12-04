@@ -2,8 +2,12 @@ package dev.shizzi
 
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings as AndroidSettings
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -11,21 +15,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 internal val WhiteTheme = lightColorScheme(
     primary = Color.Black, onPrimary = Color.White,
@@ -77,16 +80,7 @@ fun ShareDashboard(
         LaunchedEffect(setupRequested) { if (setupRequested) { adbSetup = true; onSetupHandled() } }
         if (adbSetup) AdbSetupDialog(onDismiss = { adbSetup = false }, onNotificationPairing = onPairingNotification)
         val onShizuku: () -> Unit = { adbSetup = true }
-        val hasVpn by produceState(false, context) {
-            val cm = context.getSystemService(ConnectivityManager::class.java)
-            while (isActive) {
-                value = runCatching {
-                    cm.getNetworkCapabilities(cm.activeNetwork)
-                        ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-                }.getOrDefault(false)
-                delay(1500)
-            }
-        }
+        val hasVpn = rememberHasVpn()
         val ready = state.shizukuState is ShizukuState.Ready
         val connected = state.status == UiStatus.CONNECTED
         val busy = state.status == UiStatus.LOADING || state.isBusy
@@ -123,7 +117,7 @@ fun ShareDashboard(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.WifiTethering, null, Modifier.padding(horizontal = 16.dp).size(28.dp))
+                        Icon(painterResource(R.drawable.ic_tile_tethering), null, Modifier.padding(horizontal = 16.dp).size(28.dp))
                         Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge)
                     }
 
@@ -146,8 +140,11 @@ fun ShareDashboard(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                             if (busy) CircularProgressIndicator(Modifier.size(32.dp), color = colors.background, strokeWidth = 2.dp)
-                            else Icon(if (connected) Icons.Outlined.CheckCircle else Icons.Outlined.PowerSettingsNew,
-                                null, Modifier.size(32.dp))
+                            else Icon(
+                                painterResource(if (connected) R.drawable.ic_check_circle else R.drawable.ic_power_settings_new),
+                                null,
+                                Modifier.size(32.dp),
+                            )
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(when {
                                     state.isStopping -> "停止中"
@@ -168,26 +165,26 @@ fun ShareDashboard(
                             Metric("上传", Traffic.format(state.traffic.up), Modifier.weight(1f))
                         }
                     }
-                    ActionCard(Icons.Outlined.VpnKey, "VPN", if (hasVpn) "已连接" else "未连接") {
+                    ActionCard(R.drawable.ic_vpn_key, "VPN", if (hasVpn) "已连接" else "未连接") {
                         openSettings(AndroidSettings.ACTION_VPN_SETTINGS)
                     }
-                    ActionCard(Icons.Outlined.Wifi, "热点", "设置") {
+                    ActionCard(R.drawable.ic_wifi, "热点", "设置") {
                         openSettings("android.settings.TETHER_SETTINGS")
                     }
-                    ActionCard(Icons.Outlined.VerifiedUser, "ADB", shizukuStatus,
+                    ActionCard(R.drawable.ic_verified_user, "ADB", shizukuStatus,
                         onClick = onShizuku)
                     val checking = compatibility is CompatibilityState.Checking
-                    ActionCard(Icons.Outlined.Tune, "系统接口", when {
+                    ActionCard(R.drawable.ic_tune, "系统接口", when {
                         checking -> "检查中"
                         compatibility.isCompatible -> "可用"
                         compatibility is CompatibilityState.Failed -> "检查失败"
-                        compatibility is CompatibilityState.Complete || compatibility.isOnFixPath -> "不支持"
+                        compatibility is CompatibilityState.Complete -> "不支持"
                         else -> "未检查"
                     }, onClick = if (ready && !checking) onCheck else null)
 
                     permissions.filter { !it.isGranted }.forEach { permission ->
                         ActionCard(
-                            if (permission.permission == AppPermission.NOTIFICATIONS) Icons.Outlined.NotificationsNone else Icons.Outlined.BatteryFull,
+                            if (permission.permission == AppPermission.NOTIFICATIONS) R.drawable.ic_notifications_none else R.drawable.ic_battery_full,
                             permission.permission.title, "未授权",
                         ) { onGrant(permission.permission) }
                     }
@@ -206,17 +203,79 @@ fun ShareDashboard(
 }
 
 @Composable
-private fun ActionCard(icon: ImageVector, title: String, status: String, onClick: (() -> Unit)? = null) {
+private fun rememberHasVpn(): Boolean {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasVpn by remember { mutableStateOf(false) }
+
+    DisposableEffect(context, lifecycleOwner) {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val mainHandler = Handler(Looper.getMainLooper())
+
+        fun queryActiveVpn(excluding: Network? = null): Boolean = runCatching {
+            val active = cm.activeNetwork
+            active != null && active != excluding &&
+                cm.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }.getOrDefault(false)
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                hasVpn = queryActiveVpn()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                hasVpn = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) || queryActiveVpn()
+            }
+
+            override fun onLost(network: Network) {
+                hasVpn = queryActiveVpn(excluding = network)
+            }
+        }
+
+        var registered = false
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    hasVpn = queryActiveVpn()
+                    if (!registered) {
+                        registered = runCatching {
+                            cm.registerDefaultNetworkCallback(callback, mainHandler)
+                        }.isSuccess
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    if (registered) {
+                        runCatching { cm.unregisterNetworkCallback(callback) }
+                        registered = false
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (registered) {
+                runCatching { cm.unregisterNetworkCallback(callback) }
+            }
+        }
+    }
+
+    return hasVpn
+}
+
+@Composable
+private fun ActionCard(@DrawableRes icon: Int, title: String, status: String, onClick: (() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     val content: @Composable () -> Unit = {
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-            Icon(icon, null, Modifier.size(28.dp))
+            Icon(painterResource(icon), null, Modifier.size(28.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium)
                 Text(status, style = MaterialTheme.typography.bodyMedium)
             }
-            if (onClick != null) Icon(Icons.Outlined.ChevronRight, null, Modifier.size(20.dp))
+            if (onClick != null) Icon(painterResource(R.drawable.ic_chevron_right), null, Modifier.size(20.dp))
         }
     }
     if (onClick == null) {

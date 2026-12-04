@@ -46,7 +46,7 @@ class PairingFailureTest {
         assertTrue(PairingFailure.describe(a).contains("P00"))
     }
     @Test fun `missing certificate signature algorithm is not treated as a pairing code error`() {
-        val failure = org.bouncycastle.operator.OperatorCreationException("certificate signer", java.security.NoSuchAlgorithmException())
+        val failure = java.security.GeneralSecurityException("certificate signer", java.security.NoSuchAlgorithmException())
         val text = PairingFailure.describe(failure)
         assertTrue(text.contains("P00"))
         assertTrue(text.contains("签名或加密算法不可用"))

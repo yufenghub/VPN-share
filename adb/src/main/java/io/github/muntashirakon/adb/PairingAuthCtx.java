@@ -9,20 +9,15 @@ import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 import androidx.annotation.VisibleForTesting;
 
-import org.bouncycastle.crypto.InvalidCipherTextException;
-import org.bouncycastle.crypto.digests.SHA256Digest;
-import org.bouncycastle.crypto.engines.AESEngine;
-import org.bouncycastle.crypto.generators.HKDFBytesGenerator;
-import org.bouncycastle.crypto.modes.GCMBlockCipher;
-import org.bouncycastle.crypto.modes.GCMModeCipher;
-import org.bouncycastle.crypto.params.AEADParameters;
-import org.bouncycastle.crypto.params.HKDFParameters;
-import org.bouncycastle.crypto.params.KeyParameter;
-
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.security.GeneralSecurityException;
 import java.util.Arrays;
 
+import javax.crypto.Cipher;
+import javax.crypto.Mac;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import javax.security.auth.Destroyable;
 
 import io.github.muntashirakon.crypto.spake2.Spake2Context;
@@ -39,6 +34,7 @@ class PairingAuthCtx implements Destroyable {
     // https://github.com/aosp-mirror/platform_system_core/blob/android-11.0.0_r1/adb/pairing_auth/aes_128_gcm.cpp
     private static final byte[] INFO = StringCompat.getBytes("adb pairing_auth aes-128-gcm key", "UTF-8");
     private static final int HKDF_KEY_LENGTH = 128 / 8;
+    private static final int SHA256_HASH_LENGTH = 32;
     public static final int GCM_IV_LENGTH = 12; // in bytes
 
     private final byte[] mMsg;
@@ -85,10 +81,36 @@ class PairingAuthCtx implements Destroyable {
         if (mIsDestroyed) return false;
         byte[] keyMaterial = mSpake2Ctx.processMessage(theirMsg);
         if (keyMaterial == null) return false;
-        HKDFBytesGenerator hkdf = new HKDFBytesGenerator(new SHA256Digest());
-        hkdf.init(new HKDFParameters(keyMaterial, null, INFO));
-        hkdf.generateBytes(mSecretKey, 0, mSecretKey.length);
-        return true;
+        try {
+            hkdfSha256Expand(keyMaterial, INFO, mSecretKey);
+            return true;
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("HKDF-SHA256 unavailable", e);
+        } finally {
+            Arrays.fill(keyMaterial, (byte) 0);
+        }
+    }
+
+    @VisibleForTesting
+    static void hkdfSha256Expand(@NonNull byte[] ikm, @NonNull byte[] info, @NonNull byte[] out)
+            throws GeneralSecurityException {
+        // RFC 5869 HKDF-SHA256 with empty/null salt -> 32 zero bytes; out.length <= 32 needs 1 block.
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(new byte[SHA256_HASH_LENGTH], "HmacSHA256"));
+        byte[] prk = mac.doFinal(ikm);
+        byte[] block = null;
+        try {
+            mac.init(new SecretKeySpec(prk, "HmacSHA256"));
+            mac.update(info);
+            mac.update((byte) 0x01);
+            block = mac.doFinal();
+            System.arraycopy(block, 0, out, 0, out.length);
+        } finally {
+            Arrays.fill(prk, (byte) 0);
+            if (block != null) {
+                Arrays.fill(block, (byte) 0);
+            }
+        }
     }
 
     @Nullable
@@ -118,16 +140,15 @@ class PairingAuthCtx implements Destroyable {
     @Nullable
     private byte[] encryptDecrypt(boolean forEncryption, @NonNull byte[] in, @NonNull byte[] iv) {
         if (mIsDestroyed) return null;
-        AEADParameters spec = new AEADParameters(new KeyParameter(mSecretKey), mSecretKey.length * 8, iv);
-        GCMModeCipher cipher = GCMBlockCipher.newInstance(AESEngine.newInstance());
-        cipher.init(forEncryption, spec);
-        byte[] out = new byte[cipher.getOutputSize(in.length)];
-        int newOffset = cipher.processBytes(in, 0, in.length, out, 0);
         try {
-            cipher.doFinal(out, newOffset);
-        } catch (InvalidCipherTextException e) {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(
+                    forEncryption ? Cipher.ENCRYPT_MODE : Cipher.DECRYPT_MODE,
+                    new SecretKeySpec(mSecretKey, "AES"),
+                    new GCMParameterSpec(mSecretKey.length * 8, iv));
+            return cipher.doFinal(in);
+        } catch (GeneralSecurityException e) {
             return null;
         }
-        return out;
     }
 }

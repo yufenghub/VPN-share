@@ -53,29 +53,26 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (isActive) {
-                    delay(3000)
                     val access = AdbAccess.state.value
                     if (access.connected && !access.busy && !SessionService.isSessionBusy) {
                         AdbAccess.probe()
                     }
+                    delay(10_000)
                 }
             }
         }
         setContent {
-            val settings by viewModel.settings.collectAsState()
-            if (settings != null) {
-                val session by viewModel.state.collectAsState()
-                val permissions by viewModel.permissionState.collectAsState()
-                val compatibility by viewModel.compatibilityState.collectAsState()
-                val dark = isSystemInDarkTheme()
-                SideEffect {
-                    WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = !dark
-                    WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightNavigationBars = !dark
-                }
-                ShareDashboard(session, permissions, compatibility, viewModel::toggle,
-                    viewModel::cancel, ::grantPermission, viewModel::checkCompatibility,
-                    setupRequested, { setupRequested = false }, ::requestPairing)
+            val session by viewModel.state.collectAsState()
+            val permissions by viewModel.permissionState.collectAsState()
+            val compatibility by viewModel.compatibilityState.collectAsState()
+            val dark = isSystemInDarkTheme()
+            SideEffect {
+                WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = !dark
+                WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightNavigationBars = !dark
             }
+            ShareDashboard(session, permissions, compatibility, viewModel::toggle,
+                viewModel::cancel, ::grantPermission, viewModel::checkCompatibility,
+                setupRequested, { setupRequested = false }, ::requestPairing)
         }
     }
 

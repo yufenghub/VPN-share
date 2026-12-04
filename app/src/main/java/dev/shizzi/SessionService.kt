@@ -1,13 +1,9 @@
 package dev.shizzi
 
-import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.IBinder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,14 +11,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicLong
 
 class SessionService : Service() {
@@ -35,13 +30,8 @@ class SessionService : Service() {
     private val internalState get() = sessionState
 
     private var isStopping = false
-
-    private var reportTo: AutomationCommand? = null
-
     private var startJob: Job? = null
-
     private var generation = 0
-
     private val sessionLock = Mutex()
 
     override fun onCreate() {
@@ -67,8 +57,6 @@ class SessionService : Service() {
         )
         if (current.isStopping) return START_NOT_STICKY
         isStopping = stopping
-        reportTo = intent?.getStringExtra(EXTRA_REPORT_AS)
-            ?.let { runCatching { AutomationCommand.valueOf(it) }.getOrNull() }
 
         when {
             isStopping -> stopSession()
@@ -80,22 +68,16 @@ class SessionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startSession() {
-        if (internalState.value.isBusy) {
-            announceOutcome()
-            return
-        }
+        if (internalState.value.isBusy) return
         val attempt = ++generation
         internalState.update {
             it.copy(isBusy = true, isStopping = false, status = UiStatus.LOADING, lastError = "", detail = "")
         }
 
         startJob = scope.launch {
-
-            val settings = settingsStore().settings.first()
-
             val outcome = sessionLock.withLock {
                 if (attempt != generation) return@launch
-                runCatching { controller.start(settings.isLogging, VpnMode.ALWAYS) }
+                runCatching { controller.start(logging = true) }
             }
             if (attempt != generation) return@launch
 
@@ -108,7 +90,6 @@ class SessionService : Service() {
 
             internalState.update { current -> current.applyOutcome(outcome) }
             publishState()
-            announceOutcome()
             if (internalState.value.status == UiStatus.CONNECTED) followStatus()
             else finishForegroundSession()
         }
@@ -137,9 +118,6 @@ class SessionService : Service() {
         stopSelf()
     }
 
-    private fun settingsStore(): SettingsStore =
-        (application as App).settingsStore
-
     private fun stopSession() {
         val stopped = ++generation
 
@@ -155,7 +133,6 @@ class SessionService : Service() {
         publishState()
 
         scope.launch {
-
             abandoned?.cancelAndJoin()
 
             val outcome = sessionLock.withLock {
@@ -169,7 +146,6 @@ class SessionService : Service() {
             if (stopped != generation) return@launch
             isStopping = false
             internalState.update { current -> current.applyOutcome(outcome) }
-            announceOutcome()
 
             finishForegroundSession()
         }
@@ -215,12 +191,6 @@ class SessionService : Service() {
         }
     }
 
-    private fun announceOutcome() {
-        val command = reportTo ?: return
-        reportTo = null
-        AutomationResult.announce(this, command, internalState.value)
-    }
-
     private fun publishState() {
         notificationManager().notify(
             NOTIFICATION_ID,
@@ -242,7 +212,6 @@ class SessionService : Service() {
     companion object {
         private const val NOTIFICATION_ID = 1
         const val ACTION_STOP = "dev.shizzi.STOP_SESSION"
-        const val EXTRA_REPORT_AS = "reportAs"
 
         private val commandSeq = AtomicLong(0)
 
@@ -260,23 +229,14 @@ class SessionService : Service() {
 
         val isSessionBusy: Boolean get() = liveState.value.status == UiStatus.LOADING
 
-        fun start(context: Context, reportAs: AutomationCommand? = null) {
-            context.startForegroundService(
-                Intent(context, SessionService::class.java).reporting(reportAs),
-            )
+        fun start(context: Context) {
+            context.startForegroundService(Intent(context, SessionService::class.java))
         }
 
-        fun stop(context: Context, reportAs: AutomationCommand? = null) {
+        fun stop(context: Context) {
             context.startForegroundService(
-                Intent(context, SessionService::class.java)
-                    .setAction(ACTION_STOP)
-                    .reporting(reportAs),
+                Intent(context, SessionService::class.java).setAction(ACTION_STOP),
             )
-        }
-
-        private fun Intent.reporting(command: AutomationCommand?): Intent = when (command) {
-            null -> this
-            else -> putExtra(EXTRA_REPORT_AS, command.name)
         }
     }
 }
