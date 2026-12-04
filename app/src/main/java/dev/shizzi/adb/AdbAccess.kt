@@ -29,7 +29,6 @@ object AdbAccess {
     private val activation = Mutex()
     private val reconnectLock = Any()
     private var reconnectJob: Job? = null
-    private var retainedManager: AbsAdbConnectionManager? = null
     private val localState = MutableStateFlow(AdbAccessState())
     val state = localState.asStateFlow()
     private val timer = Executors.newSingleThreadScheduledExecutor { task -> Thread(task, "adb-deadline").apply { isDaemon = true } }
@@ -41,22 +40,38 @@ object AdbAccess {
         if (paired) reconnect()
     }
 
-    fun reconnect(port: Int? = null) {
+    fun cancelReconnect() {
+        synchronized(reconnectLock) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+        }
+        if (!activation.isLocked) localState.update { it.copy(busy = false) }
+    }
+
+    fun reconnect(port: Int? = null, force: Boolean = port != null) {
         if (!paired) return
         synchronized(reconnectLock) {
-            if (reconnectJob?.isActive == true) return
+            if (!force && reconnectJob?.isActive == true) return
+            reconnectJob?.cancel()
+            val maxAttempts = if (port != null) 1 else 3
             reconnectJob = scope.launch {
-                for (attempt in 0..2) {
-                    try {
-                        ensureService(port)
-                        return@launch
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        if (attempt == 2) return@launch
-                        localState.update { it.copy(busy = true) }
-                        delay(if (attempt == 0) 1000 else 2500)
+                try {
+                    for (attempt in 0 until maxAttempts) {
+                        try {
+                            ensureService(port)
+                            return@launch
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            if (attempt == maxAttempts - 1) return@launch
+                            localState.update { it.copy(busy = true) }
+                            delay(if (attempt == 0) 1000 else 2500)
+                        }
                     }
+                } catch (cancelled: CancellationException) {
+                    val isCurrent = synchronized(reconnectLock) { reconnectJob == null || reconnectJob == coroutineContext[Job] }
+                    if (isCurrent && !activation.isLocked) localState.update { it.copy(busy = false) }
+                    throw cancelled
                 }
             }
         }
@@ -65,7 +80,7 @@ object AdbAccess {
     suspend fun probe(): Boolean = withContext(Dispatchers.IO) {
         repeat(2) { attempt ->
             val alive = runCatching {
-                ShellRpc.call("ping", timeout = 2500).getString("result").toInt() == TetherService.CONTRACT_VERSION
+                ShellRpc.callCancellable("ping", timeout = 2500).getString("result").toInt() == TetherService.CONTRACT_VERSION
             }.getOrDefault(false)
             if (alive) {
                 localState.update { it.copy(paired = paired, connected = true, error = "") }
@@ -80,6 +95,7 @@ object AdbAccess {
     suspend fun pair(port: Int, code: String, onPaired: () -> Unit = {}) = withContext(Dispatchers.IO) {
         val checkedPort = ShellProtocol.port(port.toString())
         val checkedCode = ShellProtocol.pairingCode(code)
+        cancelReconnect()
         activation.withLock {
             localState.value = AdbAccessState(paired = paired, busy = true)
             PairingDiagnostics.begin(checkedPort)
@@ -91,8 +107,10 @@ object AdbAccess {
                 localState.value = AdbAccessState(paired = true)
                 PairingDiagnostics.paired()
                 onPaired()
+            } catch (cancelled: CancellationException) {
+                localState.update { it.copy(paired = paired, busy = false) }
+                throw cancelled
             } catch (failure: Throwable) {
-                if (failure is CancellationException) throw failure
                 android.util.Log.e("VPNShareAdb", "Pairing failed", failure)
                 PairingDiagnostics.failed(failure)
                 localState.value = AdbAccessState(paired = paired, error = PairingFailure.describe(failure))
@@ -109,21 +127,19 @@ object AdbAccess {
 
     suspend fun ensureService(manualPort: Int? = null) = withContext(Dispatchers.IO) {
         activation.withLock {
-            val existing = runCatching { ShellRpc.call("ping", timeout = 3000).getString("result").toInt() }.getOrNull()
+            val existing = runCatching { ShellRpc.callCancellable("ping", timeout = 3000).getString("result").toInt() }.getOrNull()
             if (existing == TetherService.CONTRACT_VERSION) {
                 localState.value = AdbAccessState(paired = paired, connected = true)
                 return@withLock
             }
             if (existing != null) {
-                runCatching { ShellRpc.call("shutdown", timeout = 15000) }
+                runCatching { ShellRpc.callCancellable("shutdown", timeout = 15000) }
                 delay(500)
             }
             check(paired) { "ADB 未配对" }
             localState.value = AdbAccessState(paired = true, busy = true)
             var manager: AbsAdbConnectionManager? = null
             try {
-                runCatching { retainedManager?.disconnect() }
-                retainedManager = null
                 val connection = manager()
                 manager = connection
                 val rejectedPorts = mutableSetOf<Int>()
@@ -140,7 +156,7 @@ object AdbAccess {
                         connection.setTimeout(8, TimeUnit.SECONDS)
                     }
                 }
-                if (port == null) port = AdbDiscovery.findPort(App.instance, AdbDiscovery.CONNECT, 12000, rejectedPorts)
+                if (port == null) port = AdbDiscovery.awaitPort(App.instance, AdbDiscovery.CONNECT, 12000, rejectedPorts)
                 if (!connection.isConnected) check(connect(connection, port)) { "ADB 连接失败；请检查无线调试" }
                 check(preferences.edit().putInt("connect_port", port).commit())
                 val info = App.instance.applicationInfo
@@ -168,18 +184,17 @@ object AdbAccess {
                 repeat(40) {
                     if (!ready) {
                         ready = runCatching {
-                            ShellRpc.call("ping", timeout = 1000).getString("result").toInt() == TetherService.CONTRACT_VERSION
+                            ShellRpc.callCancellable("ping", timeout = 1000).getString("result").toInt() == TetherService.CONTRACT_VERSION
                         }.getOrDefault(false)
                         if (!ready) delay(250)
                     }
                 }
                 check(ready) { "本地服务启动失败" }
-                // Reuse the authenticated ADB connection while the app remains alive.
-                retainedManager = connection
-                manager = null
                 localState.value = AdbAccessState(paired = true, connected = true)
+            } catch (cancelled: CancellationException) {
+                localState.update { it.copy(paired = paired, busy = false) }
+                throw cancelled
             } catch (failure: Throwable) {
-                if (failure is CancellationException) throw failure
                 android.util.Log.e("VPNShareAdb", "Activation failed", failure)
                 localState.value = AdbAccessState(paired = true, error = connectionError(failure))
                 throw failure
@@ -206,6 +221,7 @@ object AdbAccess {
     fun markDisconnected() { localState.value = localState.value.copy(connected = false) }
 
     private fun connectionError(failure: Throwable): String = when {
+        failure.message?.contains("密钥不可用") == true -> failure.message!!
         failure.message?.contains("未发现") == true -> "未发现无线调试端口"
         failure.message?.contains("TLS") == true -> "需要无线调试 TLS 端口"
         failure.message?.contains("本地服务") == true -> "本地服务启动失败"

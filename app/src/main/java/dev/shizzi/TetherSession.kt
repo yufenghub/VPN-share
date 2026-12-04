@@ -26,6 +26,8 @@ class TetherSession(private val context: Context) {
     private var upstreamMonitor: TetheringUpstreamMonitor? = null
     private var generation = 0L
     private var hotspotClosed = AtomicBoolean(false)
+    private val startCancelled = AtomicBoolean(false)
+    private var touchedHotspot = false
     private val control = DownstreamControl(context)
     private val teardown = SessionTeardown(context)
     private val downstream = DownstreamInspector()
@@ -33,12 +35,18 @@ class TetherSession(private val context: Context) {
 
     val isActive: Boolean get() = state == SessionState.ACTIVE
 
+    fun requestStop() {
+        startCancelled.set(true)
+    }
+
     @Synchronized
     fun start(mode: VpnMode = VpnMode.AUTO): String {
         if (isActive) return status()
 
         generation++
         hotspotClosed = AtomicBoolean(false)
+        startCancelled.set(false)
+        touchedHotspot = false
         vpn = createVpnMonitor(generation)
         vpnMode = mode
         state = SessionState.STARTING
@@ -52,24 +60,31 @@ class TetherSession(private val context: Context) {
 
         return runCatching { bringUp() }
             .getOrElse { failure ->
-                if (failure !is HotspotClosedException) {
+                if (failure !is HotspotClosedException && failure !is StartCancelledException) {
                     Log.e(TAG, "start failed", failure)
                     SessionLog.error(
                         "start failed: ${failure.javaClass.simpleName}: ${failure.message}",
                     )
                 }
-                finishSession(closeHotspot = failure !is HotspotClosedException)
-                if (failure is HotspotClosedException) {
-                    detail = "热点已关闭"
-                } else {
-                    state = SessionState.ERROR
-                    detail = "${failure.javaClass.simpleName}: ${failure.message}"
+                finishSession(closeHotspot = touchedHotspot && failure !is HotspotClosedException)
+                when (failure) {
+                    is HotspotClosedException -> detail = "热点已关闭"
+                    is StartCancelledException -> detail = "已取消启动"
+                    else -> {
+                        state = SessionState.ERROR
+                        detail = "${failure.javaClass.simpleName}: ${failure.message}"
+                    }
                 }
                 status()
             }
     }
 
+    private fun checkNotCancelled() {
+        if (startCancelled.get()) throw StartCancelledException()
+    }
+
     private fun bringUp(): String {
+        checkNotCancelled()
         check(vpnMode != VpnMode.ALWAYS || vpn.isVpnPresent()) { "请先连接 VPN，再开启共享。" }
         val group = SessionResources(testNetworkApi, context.connectivityManager())
         resources = group
@@ -77,16 +92,19 @@ class TetherSession(private val context: Context) {
         val name = group.acquire(tunAddresses(), TEST_NETWORK_DNS_SERVERS, AVAILABILITY_TIMEOUT_MS)
         interfaceName = name
         SessionLog.info("tun up: $name (mtu $TUN_MTU, $TUN_ADDRESS, $TUN_ADDRESS_V6)")
+        checkNotCancelled()
 
         group.startDatapath(TUN_MTU)
         SessionLog.info("datapath attached to $name")
         followVpn(group)
+        checkNotCancelled()
 
         upstreamMonitor = runCatching {
             TetheringUpstreamMonitor(context, checkNotNull(group.acquiredNetwork), name).also { monitor ->
                 try { monitor.start() } catch (failure: Exception) { monitor.close(); throw failure }
             }
         }.onFailure { SessionLog.warn("upstream callback unavailable; using dumpsys") }.getOrNull()
+        touchedHotspot = true
         preferTestNetworks()
 
         check(restartAndConfirmTetheringUpstream(
@@ -97,6 +115,7 @@ class TetherSession(private val context: Context) {
             checkSelected = { awaitUpstream(name) },
         )) { "verifyUpstream: test network was not selected after hotspot restart" }
         SessionLog.info("upstream verified: $name is sole upstream")
+        checkNotCancelled()
         requireHotspotOpen()
 
         state = SessionState.ACTIVE
@@ -199,9 +218,11 @@ class TetherSession(private val context: Context) {
         var observed = control.wifiHotspotState()
         // A start issued while the previous AP is disabling can otherwise be rejected.
         while (observed == WifiHotspotState.DISABLING && SystemClock.elapsedRealtime() < deadline) {
+            checkNotCancelled()
             Thread.sleep(DOWNSTREAM_POLL_MS)
             observed = control.wifiHotspotState()
         }
+        checkNotCancelled()
         if (observed == WifiHotspotState.ENABLED || observed == WifiHotspotState.ENABLING) {
             SessionLog.info("Wi-Fi hotspot already enabled or enabling; reusing downstream")
         } else {
@@ -219,6 +240,7 @@ class TetherSession(private val context: Context) {
         val deadline = SystemClock.elapsedRealtime() + DOWNSTREAM_SETTLE_MS
         var sawEnabling = false
         while (SystemClock.elapsedRealtime() < deadline) {
+            checkNotCancelled()
             when (control.wifiHotspotState()) {
                 WifiHotspotState.ENABLED -> {
                     SessionLog.info("Wi-Fi hotspot ready")
@@ -238,6 +260,7 @@ class TetherSession(private val context: Context) {
     private fun awaitUpstream(name: String): Boolean {
         val deadline = SystemClock.elapsedRealtime() + UPSTREAM_SETTLE_MS
         while (SystemClock.elapsedRealtime() < deadline) {
+            checkNotCancelled()
             requireHotspotOpen()
             val observation = observeUpstream()
             val observed = observation.liveInterfaceNames(name)
@@ -255,21 +278,22 @@ class TetherSession(private val context: Context) {
         hotspotWatchdog = null
         previous?.stop()
         hotspotClosed = AtomicBoolean(false)
-        val current = control.wifiHotspotState()
-        if (current != WifiHotspotState.DISABLED && current != WifiHotspotState.FAILED) {
-            check(control.stopWifiTethering()) { "热点重启失败：无法关闭热点" }
-            val deadline = SystemClock.elapsedRealtime() + DOWNSTREAM_SETTLE_MS
-            while (control.wifiHotspotState() == WifiHotspotState.DISABLING && SystemClock.elapsedRealtime() < deadline) {
-                Thread.sleep(DOWNSTREAM_POLL_MS)
-            }
-            check(control.wifiHotspotState() == WifiHotspotState.DISABLED) { "热点重启失败：等待热点关闭超时" }
-        }
+        awaitHotspotStopped(
+            readState = control::wifiHotspotState,
+            stopHotspot = control::stopWifiTethering,
+            isCancelled = startCancelled::get,
+            nowMs = SystemClock::elapsedRealtime,
+            sleepMs = Thread::sleep,
+            timeoutMs = DOWNSTREAM_SETTLE_MS,
+            pollMs = DOWNSTREAM_POLL_MS,
+        )
         ensureDownstreamStarted()
         startHotspotWatchdog(generation, hotspotClosed)
     }
 
     @Synchronized
     fun stop(): String {
+        startCancelled.set(true)
         finishSession(closeHotspot = true)
         return status()
     }

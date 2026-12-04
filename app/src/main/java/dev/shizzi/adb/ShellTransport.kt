@@ -16,6 +16,7 @@ object ShellTransport {
     private const val MAGIC = 0x56535031
     private val random = SecureRandom()
     private val loopback = InetAddress.getByName("127.0.0.1")
+    @Volatile private var lastPort = 0
 
     private fun secret(token: String): ByteArray {
         require(token.matches(Regex("[0-9a-f]{64}")))
@@ -43,17 +44,26 @@ object ShellTransport {
         }
         throw IOException("本地服务端口不可用", last)
     }
-    fun connect(token: String, timeout: Int): Channel {
+    fun connect(token: String, timeout: Int, onSocket: ((Socket?) -> Unit)? = null): Channel {
         var last: Exception? = null
-        for (port in ports(token)) {
+        val candidates = ports(token)
+        val cached = lastPort
+        val ordered = if (cached in candidates) listOf(cached) + candidates.filter { it != cached } else candidates
+        for (port in ordered) {
             val socket = Socket()
+            onSocket?.invoke(socket)
             try {
                 socket.connect(java.net.InetSocketAddress(loopback, port), minOf(timeout, 250))
                 socket.soTimeout = minOf(timeout, 1500)
                 val channel = client(socket, token)
                 socket.soTimeout = timeout
+                lastPort = port
                 return channel
-            } catch (failure: Exception) { runCatching { socket.close() }; last = failure }
+            } catch (failure: Exception) {
+                runCatching { socket.close() }
+                onSocket?.invoke(null)
+                last = failure
+            }
         }
         throw IOException("本地服务未连接", last)
     }

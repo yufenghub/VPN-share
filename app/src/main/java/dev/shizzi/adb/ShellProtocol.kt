@@ -48,13 +48,15 @@ object ShellProtocol {
         return "'" + value.replace("'", "'\\''") + "'"
     }
 
+    const val TOKEN_ENV = "VPNSHARE_TOKEN"
+
     fun launchCommand(apk: String, nativePath: String, packageName: String, token: String, ownerUid: Int): String {
         require(ownerUid >= 10000)
         socketName(packageName, token)
         require(apk.startsWith("/data/app/") && apk.endsWith(".apk"))
-        return "CLASSPATH=${quote(apk)} /system/bin/setsid /system/bin/nohup /system/bin/app_process /system/bin " +
+        return "umask 077 && CLASSPATH=${quote(apk)} $TOKEN_ENV=${quote(token)} /system/bin/setsid /system/bin/nohup /system/bin/app_process /system/bin " +
             "--nice-name=vpnshare_shell dev.shizzi.adb.ShellBootstrap " +
-            listOf(apk, nativePath, packageName, token, ownerUid.toString()).joinToString(" ") { quote(it) } +
+            listOf(apk, nativePath, packageName, ownerUid.toString()).joinToString(" ") { quote(it) } +
             " </dev/null >${quote("/data/local/tmp/vpnshare-$ownerUid.log")} 2>&1 &"
     }
 }

@@ -18,3 +18,5 @@ enum class WifiHotspotState {
 }
 
 internal class HotspotClosedException : IllegalStateException("热点已关闭")
+
+internal class StartCancelledException : IllegalStateException("已取消启动")

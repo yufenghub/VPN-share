@@ -7,8 +7,10 @@
 package datapath
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"sync"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -28,8 +30,10 @@ const nicID tcpip.NICID = 1
 // gVisor types: gomobile carries only a narrow set across JNI, so the Kotlin
 // side sees a handle it can start and stop.
 type Session struct {
+	mu      sync.Mutex
 	stack   *stack.Stack
 	binding *networkBinding
+	cancel  context.CancelFunc
 }
 
 // Start builds a netstack over tunFD, already open, and attaches it to the TUN.
@@ -76,13 +80,14 @@ func Start(tunFD int, mtu int) (*Session, error) {
 		{Destination: header.IPv6EmptySubnet, NIC: nicID},
 	})
 
+	ctx, cancel := context.WithCancel(context.Background())
 	binding := &networkBinding{}
-	installForwarders(netStack, &net.Dialer{
+	installForwarders(ctx, netStack, &net.Dialer{
 		Timeout: dialTimeout,
 		Control: binding.control,
 	})
 
-	return &Session{stack: netStack, binding: binding}, nil
+	return &Session{stack: netStack, binding: binding, cancel: cancel}, nil
 }
 
 // SetNetwork pins every subsequent dial to a handle from
@@ -104,9 +109,17 @@ func (s *Session) SetNetwork(handle int64) {
 
 // Stop tears the netstack down. It does not close the TUN fd.
 func (s *Session) Stop() {
-	if s.stack == nil {
-		return
-	}
-	s.stack.Close()
+	s.mu.Lock()
+	cancel := s.cancel
+	netStack := s.stack
+	s.cancel = nil
 	s.stack = nil
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if netStack != nil {
+		netStack.Close()
+	}
 }

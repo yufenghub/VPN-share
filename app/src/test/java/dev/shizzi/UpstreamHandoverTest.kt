@@ -40,4 +40,70 @@ class UpstreamHandoverTest {
         val names = observed.liveInterfaceNames("testtun0")
         assertEquals(UpstreamReading.DRIFTED, classifyUpstream(names, "testtun0", observed.didTimeout))
     }
+
+    @Test fun `awaitHotspotStopped waits when state stays enabled before disabling`() {
+        val states = ArrayDeque(listOf(
+            WifiHotspotState.ENABLED,
+            WifiHotspotState.ENABLED,
+            WifiHotspotState.DISABLING,
+            WifiHotspotState.DISABLED,
+        ))
+        var now = 0L
+        var stops = 0
+        awaitHotspotStopped(
+            readState = { states.removeFirst() },
+            stopHotspot = { stops++; true },
+            nowMs = { now },
+            sleepMs = { now += it },
+            timeoutMs = 5_000L,
+            pollMs = 200L,
+        )
+        assertEquals(1, stops)
+        assertEquals(400L, now)
+    }
+
+    @Test fun `awaitHotspotStopped does not fail on UNKNOWN state after stop succeeds`() {
+        var stops = 0
+        awaitHotspotStopped(
+            readState = { WifiHotspotState.UNKNOWN },
+            stopHotspot = { stops++; true },
+            nowMs = { 0L },
+            sleepMs = { fail("should not poll when initial state is UNKNOWN") },
+            timeoutMs = 5_000L,
+            pollMs = 200L,
+        )
+        assertEquals(1, stops)
+    }
+
+    @Test fun `awaitHotspotStopped aborts immediately when start is cancelled`() {
+        var now = 0L
+        var cancelled = false
+        assertThrows(StartCancelledException::class.java) {
+            awaitHotspotStopped(
+                readState = { WifiHotspotState.ENABLED },
+                stopHotspot = { cancelled = true; true },
+                isCancelled = { cancelled },
+                nowMs = { now },
+                sleepMs = { now += it },
+                timeoutMs = 5_000L,
+                pollMs = 200L,
+            )
+        }
+        assertEquals(0L, now)
+    }
+
+    @Test fun `awaitHotspotStopped throws when hotspot never leaves enabled before deadline`() {
+        var now = 0L
+        assertThrows(IllegalStateException::class.java) {
+            awaitHotspotStopped(
+                readState = { WifiHotspotState.ENABLED },
+                stopHotspot = { true },
+                nowMs = { now },
+                sleepMs = { now += it },
+                timeoutMs = 600L,
+                pollMs = 200L,
+            )
+        }
+        assertEquals(600L, now)
+    }
 }

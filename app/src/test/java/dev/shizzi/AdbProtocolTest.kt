@@ -59,6 +59,10 @@ class AdbProtocolTest {
             ShellProtocol.launchCommand("/sdcard/app.apk", "/x", "app.test", token, 10123)
         }
         assertThrows(IllegalArgumentException::class.java) { ShellProtocol.socketName("x;id", token) }
+        val cmd = ShellProtocol.launchCommand("/data/app/base.apk", "/data/app/lib", "app.vpnshare.hotspot", token, 10123)
+        assertTrue(cmd.startsWith("umask 077 && "))
+        assertTrue(cmd.contains("${ShellProtocol.TOKEN_ENV}='$token'"))
+        assertFalse(cmd.substringAfter("dev.shizzi.adb.ShellBootstrap").contains(token))
     }
     @Test fun `encrypted identity round trips without replacing key bytes`() {
         val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()

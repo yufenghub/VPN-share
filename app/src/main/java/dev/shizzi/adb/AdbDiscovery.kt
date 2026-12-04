@@ -5,12 +5,16 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Handler
 import android.os.Looper
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.resume
 
 @Suppress("DEPRECATION")
 class AdbDiscovery(context: Context, private val type: String, private val onPort: (Int) -> Unit) : Closeable {
@@ -50,15 +54,12 @@ class AdbDiscovery(context: Context, private val type: String, private val onPor
                     callbacks.post { resolving = false; resolveNext() }
                 }
                 override fun onServiceResolved(info: NsdServiceInfo) {
+                    val local = isLocalAddress(info.host)
+                    val port = info.port
+                    val serviceName = info.serviceName
                     callbacks.post {
                         resolving = false
-                        val address = info.host
-                        val local = address != null && (address.isLoopbackAddress || runCatching {
-                            Collections.list(NetworkInterface.getNetworkInterfaces()).any { network ->
-                                Collections.list(network.inetAddresses).any { it.address.contentEquals(address.address) }
-                            }
-                        }.getOrDefault(false))
-                        if (active && local && info.port in 1..65535) { selected = info.serviceName; onPort(info.port) }
+                        if (active && local && port in 1..65535) { selected = serviceName; onPort(port) }
                         resolveNext()
                     }
                 }
@@ -88,6 +89,16 @@ class AdbDiscovery(context: Context, private val type: String, private val onPor
         const val CONNECT = "_adb-tls-connect._tcp."
         const val PAIRING = "_adb-tls-pairing._tcp."
 
+        private fun isLocalAddress(address: InetAddress?): Boolean {
+            if (address == null) return false
+            if (address.isLoopbackAddress) return true
+            return runCatching {
+                Collections.list(NetworkInterface.getNetworkInterfaces()).any { network ->
+                    Collections.list(network.inetAddresses).any { it.address.contentEquals(address.address) }
+                }
+            }.getOrDefault(false)
+        }
+
         fun findPort(context: Context, type: String, timeoutMillis: Long, excludedPorts: Set<Int> = emptySet()): Int {
             val latch = CountDownLatch(1)
             val result = AtomicInteger(0)
@@ -96,6 +107,28 @@ class AdbDiscovery(context: Context, private val type: String, private val onPor
                 check(latch.await(timeoutMillis, TimeUnit.MILLISECONDS)) { "未发现无线调试端口；请开启无线调试" }
             }
             return result.get()
+        }
+
+        suspend fun awaitPort(context: Context, type: String, timeoutMillis: Long, excludedPorts: Set<Int> = emptySet()): Int {
+            val found = withTimeoutOrNull(timeoutMillis) {
+                suspendCancellableCoroutine<Int> { continuation ->
+                    lateinit var discovery: AdbDiscovery
+                    discovery = AdbDiscovery(context, type) { port ->
+                        if (port in 1..65535 && port !in excludedPorts && continuation.isActive) {
+                            discovery.close()
+                            continuation.resume(port)
+                        }
+                    }
+                    continuation.invokeOnCancellation { discovery.close() }
+                    try {
+                        discovery.start()
+                    } catch (failure: Throwable) {
+                        discovery.close()
+                        if (continuation.isActive) continuation.cancel(failure)
+                    }
+                }
+            }
+            return found ?: error("未发现无线调试端口；请开启无线调试")
         }
     }
 }

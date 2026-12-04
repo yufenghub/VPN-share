@@ -22,12 +22,14 @@ class SessionTileService : TileService() {
     private val controller = TetherClient()
     private var restoredSession: SessionUiState? = null
     private var pendingCommand: Boolean? = null
+    private var pendingAfterSeq: Long = 0L
 
     override fun onStartListening() {
         super.onStartListening()
 
         scope?.cancel()
         pendingCommand = null
+        pendingAfterSeq = 0L
         restoredSession = null
         val created = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         scope = created
@@ -36,7 +38,9 @@ class SessionTileService : TileService() {
             SessionService.liveState.collectLatest { session ->
                 if (SessionService.isRunning) {
                     restoredSession = null
-                    if (session.isBusy || session.isStopping || session.status != UiStatus.READY) pendingCommand = null
+                }
+                if (pendingCommand != null && SessionService.commandCount > pendingAfterSeq) {
+                    pendingCommand = null
                 }
                 publish(displayedSession())
             }
@@ -60,6 +64,7 @@ class SessionTileService : TileService() {
         scope?.cancel()
         scope = null
         pendingCommand = null
+        pendingAfterSeq = 0L
         restoredSession = null
         super.onStopListening()
     }
@@ -89,6 +94,7 @@ class SessionTileService : TileService() {
     }
 
     private fun command(isStop: Boolean) {
+        pendingAfterSeq = SessionService.commandCount
         pendingCommand = isStop
         restoredSession = null
 
@@ -111,6 +117,9 @@ class SessionTileService : TileService() {
     }
 
     private fun displayedSession(): SessionUiState {
+        if (pendingCommand != null && SessionService.commandCount > pendingAfterSeq) {
+            pendingCommand = null
+        }
         val session = if (SessionService.isRunning) SessionService.liveState.value
             else restoredSession ?: SessionService.liveState.value
         return pendingCommand?.let { stopping ->
