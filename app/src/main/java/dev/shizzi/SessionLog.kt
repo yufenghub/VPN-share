@@ -75,6 +75,7 @@ object SessionLog {
         .flatMap(::readFile)
         .sortedByDescending { it.timestamp }
 
+    @Synchronized
     fun clear() {
         readPaths.forEach { path ->
             runCatching { File(path).takeIf { it.exists() }?.writeText("") }

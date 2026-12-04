@@ -19,8 +19,7 @@ class AdbIdentityStore(context: Context) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "adb-identity.v1"))
     private val alias = "${context.packageName}.adb.identity.aes.v1"
 
-    @Synchronized
-    fun loadOrCreate(): AdbIdentity {
+    fun loadOrCreate(): AdbIdentity = synchronized(lock) {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val existing = keyStore.getKey(alias, null) as? SecretKey
         val saved = file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()
@@ -39,6 +38,10 @@ class AdbIdentityStore(context: Context) {
         try { stream.write(encrypted); file.finishWrite(stream) }
         catch (failure: Throwable) { file.failWrite(stream); throw failure }
         return generated
+    }
+
+    private companion object {
+        val lock = Any()
     }
 
     private fun generate(): AdbIdentity {

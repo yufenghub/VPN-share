@@ -54,6 +54,7 @@ class PairingAuthCtx implements Destroyable {
         try {
             return new PairingAuthCtx(spake25519, password);
         } catch (IllegalArgumentException | IllegalStateException e) {
+            spake25519.destroy();
             return null;
         }
     }
@@ -65,6 +66,7 @@ class PairingAuthCtx implements Destroyable {
         try {
             return new PairingAuthCtx(spake25519, password);
         } catch (IllegalArgumentException | IllegalStateException e) {
+            spake25519.destroy();
             return null;
         }
     }

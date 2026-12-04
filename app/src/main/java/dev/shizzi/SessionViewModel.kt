@@ -48,12 +48,27 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     val permissionState: StateFlow<List<PermissionStatus>> = localPermissions.asStateFlow()
 
     private var sessionCollector: Job? = null
+    private var syncedActiveSession = false
 
     init {
         refreshShizukuState()
         refreshPermissions()
         observeSession()
-        viewModelScope.launch { dev.shizzi.adb.AdbAccess.state.collect { refreshShizukuState() } }
+        viewModelScope.launch {
+            dev.shizzi.adb.AdbAccess.state.collect { access ->
+                refreshShizukuState()
+                if (access.connected && !SessionService.isRunning && !SessionService.isSessionBusy && !syncedActiveSession) {
+                    syncedActiveSession = true
+                    val outcome = runCatching { diagnostics.status() }
+                    val restored = SessionService.liveState.value.applyOutcome(outcome)
+                    if (restored.status == UiStatus.CONNECTED && !SessionService.isRunning) {
+                        runCatching { SessionService.start(getApplication()) }
+                    }
+                } else if (!access.connected) {
+                    syncedActiveSession = false
+                }
+            }
+        }
     }
 
     private fun observeSession() {

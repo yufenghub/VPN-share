@@ -15,15 +15,17 @@ class SessionNotification(private val context: Context) {
 
         val text = bodyFor(state, isStopping)
 
-        return Notification.Builder(context, CHANNEL_ID)
+        val builder = Notification.Builder(context, CHANNEL_ID)
             .setContentTitle(titleFor(state, isStopping))
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentIntent(openAppIntent())
             .setOngoing(state.status != UiStatus.ERROR)
-            .addAction(stopAction())
-            .build()
+        if (state.status == UiStatus.CONNECTED || (state.status == UiStatus.LOADING && !isStopping && !state.isStopping)) {
+            builder.addAction(stopAction())
+        }
+        return builder.build()
     }
 
     private fun titleFor(state: SessionUiState, isStopping: Boolean): String =
@@ -84,7 +86,7 @@ class SessionNotification(private val context: Context) {
     private fun stopAction(): Notification.Action = Notification.Action.Builder(
         null,
         "停止共享",
-        PendingIntent.getService(
+        PendingIntent.getForegroundService(
             context,
             1,
             Intent(context, SessionService::class.java).setAction(SessionService.ACTION_STOP),

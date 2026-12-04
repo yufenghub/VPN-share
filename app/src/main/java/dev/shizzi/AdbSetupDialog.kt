@@ -39,7 +39,10 @@ fun AdbSetupDialog(onDismiss: () -> Unit, onNotificationPairing: () -> Unit) {
                 Text(when { state.connected -> "已连接"; busy -> "连接中"; state.paired -> "已配对"; else -> "未配对" })
                 if (!state.connected) {
                     Button(onClick = {
-                        if (state.paired) AdbAccess.reconnect() else onNotificationPairing()
+                        if (state.paired) AdbAccess.reconnect(force = true) else {
+                            AdbAccess.cancelReconnect()
+                            onNotificationPairing()
+                        }
                     }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text(if (state.paired) "连接" else "配对") }
                     if (!state.paired || pairing.active) Text("打开系统配对码窗口 → 在通知内点“输入配对码” → 输入后发送")
                     if (pairing.active) OutlinedButton(onClick = {
@@ -52,28 +55,35 @@ fun AdbSetupDialog(onDismiss: () -> Unit, onNotificationPairing: () -> Unit) {
                     OutlinedButton(onClick = {
                         runCatching { context.startActivity(AdbPairingService.notificationSettings(context)) }
                     }, modifier = Modifier.fillMaxWidth()) { Text("配对通知设置") }
-                    OutlinedButton(onClick = onNotificationPairing, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("重新配对") }
+                    OutlinedButton(onClick = {
+                        AdbAccess.cancelReconnect()
+                        onNotificationPairing()
+                    }, enabled = !submitting, modifier = Modifier.fillMaxWidth()) { Text("重新配对") }
                     Text("手动配对时，分屏保留系统配对码窗口")
                     OutlinedTextField(pairPort, { pairPort = it }, label = { Text("配对端口") }, singleLine = true,
-                        enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+                        enabled = !submitting, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(code, { code = it }, label = { Text("6 位配对码") }, singleLine = true,
-                        enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth())
+                        enabled = !submitting, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth())
                     Button(onClick = {
                         scope.launch {
                             inputError = ""
                             submitting = true
+                            AdbAccess.cancelReconnect()
                             try { AdbAccess.pair(ShellProtocol.port(pairPort), ShellProtocol.pairingCode(code)); code = "" }
-                            catch (failure: Exception) { inputError = state.error.ifBlank { failure.message ?: "配对失败" } }
+                            catch (failure: Exception) {
+                                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                                inputError = AdbAccess.state.value.error.ifBlank { failure.message ?: "配对失败" }
+                            }
                             finally { submitting = false }
                         }
-                    }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("配对") }
+                    }, enabled = !submitting, modifier = Modifier.fillMaxWidth()) { Text("配对") }
                     OutlinedTextField(connectPort, { connectPort = it }, label = { Text("连接端口（留空自动发现）") },
-                        singleLine = true, enabled = !busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+                        singleLine = true, enabled = !submitting, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
                     Button(onClick = {
                         inputError = ""
                         runCatching { connectPort.takeIf { it.isNotBlank() }?.let(ShellProtocol::port) }
-                            .onSuccess { AdbAccess.reconnect(it) }.onFailure { inputError = "端口无效" }
-                    }, enabled = !busy && state.paired, modifier = Modifier.fillMaxWidth()) { Text("连接") }
+                            .onSuccess { AdbAccess.reconnect(it, force = true) }.onFailure { inputError = "端口无效" }
+                    }, enabled = !submitting && state.paired, modifier = Modifier.fillMaxWidth()) { Text("连接") }
                     if (diagnostic.isNotBlank()) TextButton(onClick = {
                         context.getSystemService(android.content.ClipboardManager::class.java)
                             .setPrimaryClip(android.content.ClipData.newPlainText("配对诊断", diagnostic))

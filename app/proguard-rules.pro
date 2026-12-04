@@ -20,3 +20,7 @@
 -renamesourcefileattribute SourceFile
 
 -keep class io.github.muntashirakon.crypto.spake2.Spake2Context { *; }
+
+-keep class go.** { *; }
+-dontwarn go.**
+-keep class datapath.** { *; }

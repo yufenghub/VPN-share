@@ -1,9 +1,12 @@
 package datapath
 
 import (
+	"context"
 	"io"
 	"net"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -20,29 +23,75 @@ const (
 	// from a misbehaving client, not to shape normal traffic.
 	maxInFlightTCP = 512
 
+	// maxUDPFlows bounds concurrent proxied UDP associations so bursty peer
+	// fanout cannot exhaust memory or the shell process's FD limit.
+	maxUDPFlows = 256
+
 	// rcvWnd of 0 lets netstack pick its default receive window.
 	defaultRcvWnd = 0
 
 	// dialTimeout bounds how long a client waits for an unreachable host.
 	dialTimeout = 10 * time.Second
 
+	// halfCloseTimeout bounds how long the remaining direction stays open after
+	// one side sends FIN, preventing dead peers from pinning sockets forever.
+	halfCloseTimeout = 30 * time.Second
+
 	// udpFlowTimeout closes an idle UDP association. DNS exchanges finish in
 	// milliseconds; QUIC keeps its own keepalives well inside this.
 	udpFlowTimeout = 60 * time.Second
+
+	// udpReadPollInterval limits how long a quiet direction sleeps before
+	// rechecking whether the opposite direction refreshed the shared idle clock.
+	udpReadPollInterval = 5 * time.Second
 )
+
+var udpBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, maxDatagramSize)
+		return &buf
+	},
+}
+
+type udpFlowLimiter struct {
+	limit  int32
+	active atomic.Int32
+}
+
+func (l *udpFlowLimiter) acquire() bool {
+	for {
+		cur := l.active.Load()
+		if cur >= l.limit {
+			return false
+		}
+		if l.active.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (l *udpFlowLimiter) release() {
+	l.active.Add(-1)
+}
+
+type closeWriter interface {
+	CloseWrite() error
+}
 
 // installForwarders routes inbound flows to userspace handlers.
 //
 // Without these the stack silently drops every packet: nothing is listening on
 // the addresses tethered clients dial, because those addresses belong to hosts
 // out on the internet rather than to this stack.
-func installForwarders(netStack *stack.Stack, dialer *net.Dialer) {
+func installForwarders(ctx context.Context, netStack *stack.Stack, dialer *net.Dialer) {
+	udpLimiter := &udpFlowLimiter{limit: maxUDPFlows}
+
 	tcpForwarder := tcp.NewForwarder(netStack, defaultRcvWnd, maxInFlightTCP,
-		func(request *tcp.ForwarderRequest) { forwardTCP(request, dialer) })
+		func(request *tcp.ForwarderRequest) { forwardTCP(ctx, request, dialer) })
 	netStack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
 
 	udpForwarder := udp.NewForwarder(netStack,
-		func(request *udp.ForwarderRequest) bool { return forwardUDP(request, dialer) })
+		func(request *udp.ForwarderRequest) bool { return forwardUDP(ctx, request, dialer, udpLimiter) })
 	netStack.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 }
 
@@ -51,10 +100,10 @@ func installForwarders(netStack *stack.Stack, dialer *net.Dialer) {
 // The upstream socket is dialed before the client endpoint is created, so a
 // refused or unreachable destination sends the client a RST rather than
 // completing a handshake that then dies.
-func forwardTCP(request *tcp.ForwarderRequest, dialer *net.Dialer) {
+func forwardTCP(ctx context.Context, request *tcp.ForwarderRequest, dialer *net.Dialer) {
 	id := request.ID()
 
-	upstream, err := dialer.Dial("tcp", destinationOf(id))
+	upstream, err := dialer.DialContext(ctx, "tcp", destinationOf(id))
 	if err != nil {
 		request.Complete(true)
 		return
@@ -78,11 +127,16 @@ func forwardTCP(request *tcp.ForwarderRequest, dialer *net.Dialer) {
 // Returning false leaves the request unhandled, which makes the stack send the
 // client an ICMP port unreachable — the right answer when the destination
 // could not be reached, and better than dropping the datagram silently.
-func forwardUDP(request *udp.ForwarderRequest, dialer *net.Dialer) bool {
+func forwardUDP(ctx context.Context, request *udp.ForwarderRequest, dialer *net.Dialer, limiter *udpFlowLimiter) bool {
+	if ctx.Err() != nil || !limiter.acquire() {
+		return false
+	}
+
 	id := request.ID()
 
-	upstream, err := dialer.Dial("udp", destinationOf(id))
+	upstream, err := dialer.DialContext(ctx, "udp", destinationOf(id))
 	if err != nil {
+		limiter.release()
 		return false
 	}
 
@@ -90,75 +144,102 @@ func forwardUDP(request *udp.ForwarderRequest, dialer *net.Dialer) bool {
 	endpoint, tcpipErr := request.CreateEndpoint(&queue)
 	if tcpipErr != nil {
 		upstream.Close()
+		limiter.release()
 		return false
 	}
 
 	client := gonet.NewUDPConn(&queue, endpoint)
-	go relayDatagrams(client, upstream)
+	go func() {
+		defer limiter.release()
+		relayDatagramsWithTimeout(client, upstream, udpFlowTimeout)
+	}()
 	return true
 }
 
-// relay copies bytes both ways until either side finishes, then closes both.
-//
-// Half-close is deliberately not propagated: a client that shuts down its write
-// side still expects to read the response, but tracking that per direction adds
-// state this prototype does not need. Both sides close when either completes.
+// relay copies bytes both ways, propagating half-close (FIN) when one direction
+// finishes cleanly so responses to half-closed requests are not truncated.
 func relay(client, upstream net.Conn) {
 	defer client.Close()
 	defer upstream.Close()
 
 	done := make(chan struct{}, 2)
 
-	go func() {
-		io.Copy(upstream, client)
+	copyDir := func(dst, src net.Conn) {
+		_, err := io.Copy(dst, src)
+		if err == nil {
+			if cw, ok := dst.(closeWriter); ok {
+				_ = cw.CloseWrite()
+			}
+			_ = dst.SetReadDeadline(time.Now().Add(halfCloseTimeout))
+		} else {
+			_ = dst.Close()
+		}
 		done <- struct{}{}
-	}()
-	go func() {
-		io.Copy(client, upstream)
-		done <- struct{}{}
-	}()
+	}
 
+	go copyDir(upstream, client)
+	go copyDir(client, upstream)
+
+	<-done
 	<-done
 }
 
-// relayDatagrams copies datagrams both ways until the flow goes idle.
-//
-// Unlike TCP there is no close to observe, so an idle deadline is the only
-// thing that reclaims the association.
-func relayDatagrams(client, upstream net.Conn) {
-	defer client.Close()
-	defer upstream.Close()
+// relayDatagramsWithTimeout copies datagrams both ways until both directions
+// have been idle for idleTimeout.
+func relayDatagramsWithTimeout(client, upstream net.Conn, idleTimeout time.Duration) {
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
 
 	done := make(chan struct{}, 2)
 
 	go func() {
-		copyWithIdleTimeout(upstream, client)
+		copyWithIdleTimeout(upstream, client, &lastActivity, idleTimeout)
 		done <- struct{}{}
 	}()
 	go func() {
-		copyWithIdleTimeout(client, upstream)
+		copyWithIdleTimeout(client, upstream, &lastActivity, idleTimeout)
 		done <- struct{}{}
 	}()
 
 	<-done
+	_ = client.Close()
+	_ = upstream.Close()
+	<-done
 }
 
-// copyWithIdleTimeout copies until either side errors or the flow goes idle.
-func copyWithIdleTimeout(dst, src net.Conn) {
-	buffer := make([]byte, maxDatagramSize)
+// copyWithIdleTimeout copies until either side errors or the shared activity
+// timestamp stays quiet for idleTimeout.
+func copyWithIdleTimeout(dst, src net.Conn, lastActivity *atomic.Int64, idleTimeout time.Duration) {
+	bufPtr := udpBufferPool.Get().(*[]byte)
+	defer udpBufferPool.Put(bufPtr)
+	buffer := *bufPtr
 
 	for {
-		if err := src.SetReadDeadline(time.Now().Add(udpFlowTimeout)); err != nil {
+		remaining := idleTimeout - time.Since(time.Unix(0, lastActivity.Load()))
+		if remaining <= 0 {
+			return
+		}
+		tick := remaining
+		if tick > udpReadPollInterval {
+			tick = udpReadPollInterval
+		}
+		if err := src.SetReadDeadline(time.Now().Add(tick)); err != nil {
 			return
 		}
 
 		read, err := src.Read(buffer)
 		if read > 0 {
+			lastActivity.Store(time.Now().UnixNano())
 			if _, writeErr := dst.Write(buffer[:read]); writeErr != nil {
 				return
 			}
 		}
 		if err != nil {
+			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				if time.Since(time.Unix(0, lastActivity.Load())) < idleTimeout {
+					continue
+				}
+			}
 			return
 		}
 	}

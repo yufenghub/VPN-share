@@ -12,9 +12,10 @@ class TetherService : ITetherService.Stub {
 
     private val shellContext: Context by lazy { asShellContext(context) }
     private val runner: ProbeRunner by lazy { ProbeRunner(shellContext) }
-    private val session: TetherSession by lazy { TetherSession(shellContext) }
+    @Volatile
+    private var activeSession: TetherSession? = null
+    private val session: TetherSession by lazy { TetherSession(shellContext).also { activeSession = it } }
     private val compatibility: CompatibilityCheck by lazy { CompatibilityCheck(shellContext) }
-    private val apexInstaller: ApexInstaller by lazy { ApexInstaller() }
 
     @Suppress("unused")
     constructor() : this(acquireSystemContext())
@@ -22,6 +23,10 @@ class TetherService : ITetherService.Stub {
     constructor(context: Context) {
         this.context = context
         liveInstance = this
+    }
+
+    fun requestStop() {
+        activeSession?.requestStop()
     }
 
     override fun getContractVersion(): Int = CONTRACT_VERSION
@@ -52,18 +57,12 @@ class TetherService : ITetherService.Stub {
         runCatching { compatibility.run().toJson() }
             .getOrElse { failure -> errorReport("checkCompatibility", failure) }
 
-    override fun installTetheringApex(apex: ParcelFileDescriptor): String =
-        runCatching { apexInstaller.stage(apex).toJson() }
-            .getOrElse { failure -> stagingError(failure) }
+    override fun installTetheringApex(apex: ParcelFileDescriptor): String {
+        runCatching { apex.close() }
+        return StagingOutcome(isStaged = false, rawOutput = "ADB 模式不提供系统模块安装").toJson()
+    }
 
-    override fun rebootDevice(): String =
-        runCatching {
-            Runtime.getRuntime().exec(arrayOf("svc", "power", "reboot"))
-            ""
-        }.getOrElse { failure ->
-            Log.e(TAG, "rebootDevice failed", failure)
-            "${failure.javaClass.simpleName}: ${failure.message}"
-        }
+    override fun rebootDevice(): String = "ADB 模式不提供重启操作"
 
     override fun clearLog() {
         runCatching { SessionLog.clear() }
@@ -90,14 +89,6 @@ class TetherService : ITetherService.Stub {
             put("state", SessionState.ERROR.name)
             put("detail", "$operation: ${failure.javaClass.simpleName}: ${failure.message}")
         }.toString()
-    }
-
-    private fun stagingError(failure: Throwable): String {
-        Log.e(TAG, "installTetheringApex failed", failure)
-        return StagingOutcome(
-            isStaged = false,
-            rawOutput = "installTetheringApex: ${failure.javaClass.simpleName}: ${failure.message}",
-        ).toJson()
     }
 
     private fun errorReport(operation: String, failure: Throwable): String {

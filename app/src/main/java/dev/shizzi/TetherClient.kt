@@ -91,7 +91,10 @@ class TetherClient {
 
     private suspend fun call(op: String, args: JSONObject = JSONObject()): String = withContext(Dispatchers.IO) {
         AdbAccess.ensureService()
-        try { ShellRpc.call(op, args).getString("result") }
+        try { ShellRpc.callCancellable(op, args).getString("result") }
+        catch (cancelled: CancellationException) {
+            throw cancelled
+        }
         catch (failure: Exception) {
             if (!AdbAccess.probe()) onSessionLost?.invoke()
             throw failure

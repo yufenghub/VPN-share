@@ -78,4 +78,35 @@ class ShellTransportTest {
             }
         })
     }
+
+    @Test fun `closing tracked socket unblocks a stalled RPC read`() {
+        val workers = Executors.newFixedThreadPool(2) { task -> Thread(task).apply { isDaemon = true } }
+        val server = ShellTransport.listen(token)
+        val releaseServer = CountDownLatch(1)
+        try {
+            workers.submit {
+                server.accept().use { accepted ->
+                    accepted.soTimeout = 5000
+                    ShellTransport.accept(accepted, token).use { channel ->
+                        channel.read()
+                        releaseServer.await(5, TimeUnit.SECONDS)
+                    }
+                }
+            }
+            val activeSocket = java.util.concurrent.atomic.AtomicReference<Socket?>(null)
+            val channel = ShellTransport.connect(token, 5000) { activeSocket.set(it) }
+            channel.use {
+                it.write("stalled")
+                workers.submit {
+                    Thread.sleep(100)
+                    activeSocket.get()?.close()
+                }
+                assertThrows(IOException::class.java) { it.read() }
+            }
+        } finally {
+            releaseServer.countDown()
+            runCatching { server.close() }
+            workers.shutdownNow()
+        }
+    }
 }

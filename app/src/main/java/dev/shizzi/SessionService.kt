@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 class SessionService : Service() {
 
@@ -50,17 +51,24 @@ class SessionService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (internalState.value.isStopping) return START_NOT_STICKY
-        isStopping = intent?.action == ACTION_STOP
-        reportTo = intent?.getStringExtra(EXTRA_REPORT_AS)
-            ?.let { runCatching { AutomationCommand.valueOf(it) }.getOrNull() }
+        commandSeq.incrementAndGet()
+        val stopping = intent?.action == ACTION_STOP
+        val current = internalState.value
+        val initialState = when {
+            current.isStopping || current.isBusy || current.status == UiStatus.CONNECTED -> current
+            else -> SessionUiState(status = UiStatus.LOADING, isBusy = true, isStopping = stopping)
+        }
         startForeground(
             NOTIFICATION_ID,
             notification.build(
-                SessionUiState(status = UiStatus.LOADING),
-                isStopping,
+                initialState,
+                stopping || initialState.isStopping,
             ),
         )
+        if (current.isStopping) return START_NOT_STICKY
+        isStopping = stopping
+        reportTo = intent?.getStringExtra(EXTRA_REPORT_AS)
+            ?.let { runCatching { AutomationCommand.valueOf(it) }.getOrNull() }
 
         when {
             isStopping -> stopSession()
@@ -78,7 +86,7 @@ class SessionService : Service() {
         }
         val attempt = ++generation
         internalState.update {
-            it.copy(isBusy = true, status = UiStatus.LOADING, lastError = "", detail = "")
+            it.copy(isBusy = true, isStopping = false, status = UiStatus.LOADING, lastError = "", detail = "")
         }
 
         startJob = scope.launch {
@@ -168,6 +176,9 @@ class SessionService : Service() {
     }
 
     private fun handleSessionLost() {
+        generation++
+        startJob?.cancel()
+        startJob = null
         statusPoller.stop()
 
         isStopping = false
@@ -176,8 +187,13 @@ class SessionService : Service() {
         internalState.update {
             it.copy(
                 isBusy = false,
+                isStopping = false,
                 status = UiStatus.ERROR,
                 interfaceName = "",
+                isVpnBound = false,
+                isVpnBypassed = false,
+                clientCount = 0,
+                traffic = Traffic(),
                 lastError = "Session ended unexpectedly — dropping the hotspot…",
             )
         }
@@ -192,9 +208,10 @@ class SessionService : Service() {
                 else -> SessionLog.error("orphan recovery failed: $problem")
             }
 
-            internalState.update { current -> current.copy(lastError = notification.describeLoss(problem)) }
-            publishState()
-            stopSelf()
+            internalState.update { current ->
+                current.copy(isBusy = false, isStopping = false, lastError = notification.describeLoss(problem))
+            }
+            finishForegroundSession()
         }
     }
 
@@ -226,6 +243,10 @@ class SessionService : Service() {
         private const val NOTIFICATION_ID = 1
         const val ACTION_STOP = "dev.shizzi.STOP_SESSION"
         const val EXTRA_REPORT_AS = "reportAs"
+
+        private val commandSeq = AtomicLong(0)
+
+        val commandCount: Long get() = commandSeq.get()
 
         private val sessionState = MutableStateFlow(SessionUiState())
 

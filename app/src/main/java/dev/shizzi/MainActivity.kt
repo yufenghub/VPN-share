@@ -45,14 +45,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setupRequested = intent.getBooleanExtra("adb_setup", false)
+        if (savedInstanceState == null && intent.getBooleanExtra("adb_setup", false)) {
+            setupRequested = true
+            intent.removeExtra("adb_setup")
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (isActive) {
                     delay(3000)
                     val access = AdbAccess.state.value
-                    if (!access.busy && access.paired && !SessionService.isSessionBusy) AdbAccess.reconnect()
+                    if (access.connected && !access.busy && !SessionService.isSessionBusy) {
+                        AdbAccess.probe()
+                    }
                 }
             }
         }

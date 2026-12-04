@@ -15,15 +15,15 @@ object ShellServerMain {
     @JvmStatic
     fun main(args: Array<String>) {
         require(Process.myUid() == 2000) { "ADB shell required" }
-        require(args.size == 5)
+        require(args.size == 4 || args.size == 5)
         HiddenApiBypass.addHiddenApiExemptions("L")
         if (Looper.myLooper() == null) Looper.prepareMainLooper()
         val activityThread = Class.forName("android.app.ActivityThread")
         val main = activityThread.getMethod("systemMain").invoke(null)
         val context = activityThread.getMethod("getSystemContext").invoke(main) as Context
         val packageName = args[2]
-        val token = args[3]
-        val ownerUid = args[4].toInt()
+        val token = if (args.size == 5) args[3] else requireNotNull(System.getenv(ShellProtocol.TOKEN_ENV)) { "Missing RPC token" }
+        val ownerUid = args.last().toInt()
         val installed = context.packageManager.getApplicationInfo(packageName, 0)
         require(installed.uid == ownerUid && installed.sourceDir == args[0])
         val service = TetherService(context)
@@ -32,12 +32,16 @@ object ShellServerMain {
             java.util.concurrent.ArrayBlockingQueue<Runnable>(8))
         val lifecycle = Executors.newSingleThreadScheduledExecutor()
         fun shutdown() {
+            service.requestStop()
             runCatching { synchronized(service) { service.stop() } }
             runCatching { server.close() }
             requests.shutdownNow(); lifecycle.shutdownNow()
             exitProcess(0)
         }
-        Runtime.getRuntime().addShutdownHook(Thread { runCatching { service.stop() } })
+        Runtime.getRuntime().addShutdownHook(Thread {
+            service.requestStop()
+            runCatching { service.stop() }
+        })
         lifecycle.scheduleWithFixedDelay({
             val lookup = runCatching { context.packageManager.getApplicationInfo(packageName, 0) }
             val current = lookup.getOrNull()
@@ -69,6 +73,7 @@ object ShellServerMain {
                 val op = request.getString("op")
                 require(op in ShellProtocol.operations)
                 val args = request.optJSONObject("args") ?: JSONObject()
+                if (op == "stop" || op == "shutdown") service.requestStop()
                 val result = if (op == "ping") service.getContractVersion().toString() else synchronized(service) {
                     when (op) {
                         "start" -> service.start(args.optBoolean("logging", true), "ALWAYS")

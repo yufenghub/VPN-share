@@ -62,7 +62,8 @@ class AdbPairingService : Service() {
             }.also { it.start() }
             scope.launch {
                 delay(300000)
-                stopSelf()
+                while (pairing) delay(1000)
+                if (!ui.value.finished) stopSelf()
             }
             update(ui.value)
         }

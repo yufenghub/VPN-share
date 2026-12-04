@@ -8,13 +8,22 @@ plugins {
 }
 
 fun sourceFingerprint(projectDir: File): Int {
-    val sources = File(projectDir, "src/main/java")
-    if (!sources.isDirectory) return 0
-
-    return sources.walkTopDown()
-        .filter { it.isFile && it.extension in setOf("kt", "java") }
-        .sortedBy { it.path }
-        .fold(7) { hash, file -> hash * 31 + file.readText().hashCode() }
+    val roots = listOf(
+        File(projectDir, "src/main/java") to setOf("kt", "java"),
+        File(projectDir.parentFile, "datapath") to setOf("go"),
+    )
+    return roots.flatMap { (root, extensions) ->
+        if (!root.isDirectory) emptyList()
+        else root.walkTopDown()
+            .filter { it.isFile && it.extension in extensions }
+            .map { file -> file.relativeTo(projectDir.parentFile).invariantSeparatorsPath to file }
+            .toList()
+    }
+        .sortedBy { it.first }
+        .fold(7) { hash, (path, file) ->
+            val normalized = file.readText().replace("\r\n", "\n")
+            (hash * 31 + path.hashCode()) * 31 + normalized.hashCode()
+        }
 }
 
 val gomobileBind by tasks.registering(Exec::class) {
