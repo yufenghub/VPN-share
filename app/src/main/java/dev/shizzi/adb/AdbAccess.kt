@@ -92,7 +92,18 @@ object AdbAccess {
         false
     }
 
-    suspend fun pair(port: Int, code: String, onPaired: () -> Unit = {}) = withContext(Dispatchers.IO) {
+    fun prewarmIdentity() {
+        scope.launch {
+            runCatching { AdbIdentityStore(App.instance).loadOrCreate() }
+        }
+    }
+
+    suspend fun pair(
+        port: Int,
+        code: String,
+        preferredConnectPort: Int? = null,
+        onPaired: () -> Unit = {},
+    ) = withContext(Dispatchers.IO) {
         val checkedPort = ShellProtocol.port(port.toString())
         val checkedCode = ShellProtocol.pairingCode(code)
         cancelReconnect()
@@ -104,7 +115,7 @@ object AdbAccess {
                 manager = manager()
                 check(manager.pair("127.0.0.1", checkedPort, checkedCode)) { "配对失败" }
                 check(preferences.edit().putBoolean("paired_v1", true).commit())
-                localState.value = AdbAccessState(paired = true)
+                localState.value = AdbAccessState(paired = true, busy = true)
                 PairingDiagnostics.paired()
                 onPaired()
             } catch (cancelled: CancellationException) {
@@ -117,7 +128,7 @@ object AdbAccess {
                 throw failure
             } finally { runCatching { manager?.disconnect() } }
         }
-        try { ensureService(); PairingDiagnostics.connected() }
+        try { ensureService(preferredPort = preferredConnectPort); PairingDiagnostics.connected() }
         catch (failure: Throwable) {
             if (failure is CancellationException) throw failure
             PairingDiagnostics.activationFailed(failure)
@@ -125,7 +136,7 @@ object AdbAccess {
         }
     }
 
-    suspend fun ensureService(manualPort: Int? = null) = withContext(Dispatchers.IO) {
+    suspend fun ensureService(manualPort: Int? = null, preferredPort: Int? = null) = withContext(Dispatchers.IO) {
         activation.withLock {
             val existing = runCatching { ShellRpc.callCancellable("ping", timeout = 3000).getString("result").toInt() }.getOrNull()
             if (existing == TetherService.CONTRACT_VERSION) {
@@ -145,16 +156,21 @@ object AdbAccess {
                 val rejectedPorts = mutableSetOf<Int>()
                 var port = manualPort?.also { ShellProtocol.port(it.toString()) }
                 if (port == null) {
-                    val cached = preferences.getInt("connect_port", 0)
-                    if (cached in 1..65535) {
+                    val candidates = listOfNotNull(
+                        preferredPort?.takeIf { it in 1..65535 },
+                        preferences.getInt("connect_port", 0).takeIf { it in 1..65535 },
+                    ).distinct()
+                    for (candidate in candidates) {
                         connection.setTimeout(2, TimeUnit.SECONDS)
-                        if (runCatching { connect(connection, cached) }.getOrDefault(false)) port = cached
-                        else {
-                            rejectedPorts += cached
+                        if (runCatching { connect(connection, candidate) }.getOrDefault(false)) {
+                            port = candidate
+                            break
+                        } else {
+                            rejectedPorts += candidate
                             runCatching { connection.disconnect() }
                         }
-                        connection.setTimeout(8, TimeUnit.SECONDS)
                     }
+                    connection.setTimeout(8, TimeUnit.SECONDS)
                 }
                 if (port == null) port = AdbDiscovery.awaitPort(App.instance, AdbDiscovery.CONNECT, 12000, rejectedPorts)
                 if (!connection.isConnected) check(connect(connection, port)) { "ADB 连接失败；请检查无线调试" }
@@ -166,7 +182,7 @@ object AdbAccess {
                 // Legacy shell: allocates a PTY whose hangup can kill a background
                 // child before nohup has installed its signal handler.
                 connection.openStream("shell,v2,raw:$command").use { stream ->
-                    val deadline = timer.schedule({ runCatching { stream.close() } }, 5, TimeUnit.SECONDS)
+                    val deadline = timer.schedule({ runCatching { stream.close() } }, 1500, TimeUnit.MILLISECONDS)
                     try {
                         val input = stream.openInputStream()
                         var count = 0
@@ -181,12 +197,12 @@ object AdbAccess {
                     } finally { deadline.cancel(false) }
                 }
                 var ready = false
-                repeat(40) {
+                repeat(50) {
                     if (!ready) {
                         ready = runCatching {
                             ShellRpc.callCancellable("ping", timeout = 1000).getString("result").toInt() == TetherService.CONTRACT_VERSION
                         }.getOrDefault(false)
-                        if (!ready) delay(250)
+                        if (!ready) delay(150)
                     }
                 }
                 check(ready) { "本地服务启动失败" }

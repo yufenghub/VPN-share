@@ -19,7 +19,7 @@ class SessionNotification(private val context: Context) {
             .setContentTitle(titleFor(state, isStopping))
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_tile_tethering)
             .setContentIntent(openAppIntent())
             .setOngoing(state.status != UiStatus.ERROR)
         if (state.status == UiStatus.CONNECTED || (state.status == UiStatus.LOADING && !isStopping && !state.isStopping)) {
@@ -60,8 +60,8 @@ class SessionNotification(private val context: Context) {
     private fun connectedBody(state: SessionUiState): String = when (state.clientCount) {
         0 -> "等待设备连接"
         else -> "${deviceCount(state.clientCount)} · " +
-            "$DOWN_ARROW ${Traffic.format(state.traffic.down)} · " +
-            "$UP_ARROW ${Traffic.format(state.traffic.up)}"
+            "$DOWN_ARROW ${Traffic.formatSpeed(state.speed.down)} (${Traffic.format(state.traffic.down)}) · " +
+            "$UP_ARROW ${Traffic.formatSpeed(state.speed.up)} (${Traffic.format(state.traffic.up)})"
     }
 
     private fun deviceCount(clients: Int): String = when (clients) {

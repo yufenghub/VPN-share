@@ -160,9 +160,9 @@ fun ShareDashboard(
 
                     if (connected) {
                         Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Metric("设备", state.clientCount.toString(), Modifier.weight(1f))
-                            Metric("下载", Traffic.format(state.traffic.down), Modifier.weight(1f))
-                            Metric("上传", Traffic.format(state.traffic.up), Modifier.weight(1f))
+                            Metric("设备", state.clientCount.toString(), null, Modifier.weight(1f))
+                            Metric("下载", Traffic.formatSpeed(state.speed.down), "总计 ${Traffic.format(state.traffic.down)}", Modifier.weight(1f))
+                            Metric("上传", Traffic.formatSpeed(state.speed.up), "总计 ${Traffic.format(state.traffic.up)}", Modifier.weight(1f))
                         }
                     }
                     ActionCard(R.drawable.ic_vpn_key, "VPN", if (hasVpn) "已连接" else "未连接") {
@@ -290,10 +290,13 @@ private fun ActionCard(@DrawableRes icon: Int, title: String, status: String, on
 }
 
 @Composable
-private fun Metric(label: String, value: String, modifier: Modifier) {
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+private fun Metric(label: String, value: String, detail: String?, modifier: Modifier) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(value, style = MaterialTheme.typography.titleMedium)
         Text(label, style = MaterialTheme.typography.bodyMedium)
+        if (detail != null) {
+            Text(detail, style = MaterialTheme.typography.bodySmall)
+        }
     }
 }
 

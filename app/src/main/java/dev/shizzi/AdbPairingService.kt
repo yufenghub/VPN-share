@@ -27,6 +27,9 @@ data class PairingUiState(
 class AdbPairingService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var browser: AdbDiscovery? = null
+    private var connectBrowser: AdbDiscovery? = null
+    @Volatile
+    private var discoveredConnectPort: Int = 0
     private var endpoint = PairingSession(java.security.SecureRandom().nextLong())
     private val savedEndpoint get() = getSharedPreferences("adb_pairing_notification", MODE_PRIVATE)
     private var pairing = false
@@ -34,8 +37,13 @@ class AdbPairingService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(ID, notification(ui.value.status))
-        if (intent?.action == CANCEL) { stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == CANCEL) {
+            startForeground(ID, notification(ui.value.status))
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val code = intent?.getStringExtra(CODE)
+            ?: intent?.let { RemoteInput.getResultsFromIntent(it) }?.getCharSequence(CODE)?.toString()
         if (browser == null) {
             // Shizuku keeps the discovered port in its reply PendingIntent so a service
             // recreation does not lose it. Also validate our persisted revision and age.
@@ -48,7 +56,16 @@ class AdbPairingService : Service() {
                     endpoint = PairingSession(revision - 1).also { it.discovered(port) }
                 }
             }
-            ui.value = PairingUiState(active = true, port = endpoint.port, revision = endpoint.revision)
+            ui.value = PairingUiState(
+                active = true,
+                port = endpoint.port,
+                revision = endpoint.revision,
+                busy = code != null,
+                status = if (code != null) "正在配对…" else ui.value.status,
+            )
+            // Pre-generate RSA identity and discover ADB connect port while the user types the code.
+            AdbAccess.prewarmIdentity()
+            startForeground(ID, notification(ui.value.status))
             browser = AdbDiscovery(this, AdbDiscovery.PAIRING) { discovered ->
                 val previous = endpoint.port
                 if (discovered == previous) return@AdbDiscovery
@@ -60,15 +77,21 @@ class AdbPairingService : Service() {
                     else if (discovered == 0) "打开无线调试 → 使用配对码配对设备" else "点“输入配对码”，输入当前 6 位码后发送"),
                     alert = discovered != 0 && !pairing)
             }.also { it.start() }
+            connectBrowser = AdbDiscovery(this, AdbDiscovery.CONNECT) { discovered ->
+                if (discovered in 1..65535) discoveredConnectPort = discovered
+            }.also { it.start() }
             scope.launch {
                 delay(300000)
                 while (pairing) delay(1000)
                 if (!ui.value.finished) stopSelf()
             }
-            update(ui.value)
+        } else {
+            if (code != null && !pairing && !ui.value.finished) {
+                // Immediately replace RemoteInput action so SystemUI stops the send spinner right away.
+                ui.value = ui.value.copy(busy = true, status = "正在配对…")
+            }
+            startForeground(ID, notification(ui.value.status))
         }
-        val code = intent?.getStringExtra(CODE)
-            ?: intent?.let { RemoteInput.getResultsFromIntent(it) }?.getCharSequence(CODE)?.toString()
         if (code != null) submitCode(code, intent?.getIntExtra(PORT, 0) ?: 0, intent?.getLongExtra(REVISION, Long.MIN_VALUE) ?: Long.MIN_VALUE)
         return START_NOT_STICKY
     }
@@ -76,24 +99,34 @@ class AdbPairingService : Service() {
     private fun submitCode(code: String, manualPort: Int, revision: Long) {
         if (pairing || ui.value.finished) return
         val checked = runCatching { ShellProtocol.pairingCode(code) }.getOrNull()
-        if (checked == null) { update(ui.value.copy(status = "请输入 6 位配对码")); return }
+        if (checked == null) { update(ui.value.copy(busy = false, status = "请输入 6 位配对码")); return }
         val selected = endpoint.endpoint(revision, manualPort)
         if (selected == null) {
-            update(ui.value.copy(status = if (revision != endpoint.revision) "配对码已失效；请输入系统窗口的新码"
+            update(ui.value.copy(busy = false, status = if (revision != endpoint.revision) "配对码已失效；请输入系统窗口的新码"
                 else "未发现端口；请打开系统配对码窗口，等待输入通知"))
             return
         }
         pairing = true
-        update(ui.value.copy(busy = true, status = "配对中"))
+        update(ui.value.copy(busy = true, status = "正在配对…"))
         scope.launch {
             var accepted = false
-            val result = runCatching { AdbAccess.pair(selected, checked) { accepted = true } }
+            val preferredConnect = discoveredConnectPort.takeIf { it in 1..65535 }
+            val result = runCatching {
+                AdbAccess.pair(selected, checked, preferredConnectPort = preferredConnect) {
+                    accepted = true
+                    scope.launch {
+                        if (!ui.value.finished) {
+                            update(ui.value.copy(busy = true, status = "配对成功，正在启动服务…"))
+                        }
+                    }
+                }
+            }
             result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
             pairing = false
             if (result.isSuccess || accepted) {
                 update(ui.value.copy(busy = false, finished = true,
-                    status = if (AdbAccess.state.value.connected) "已连接" else "已配对；请开启无线调试后连接"))
-                delay(1200)
+                    status = if (AdbAccess.state.value.connected) "已配对并连接" else "已配对；请开启无线调试后连接"))
+                delay(800)
                 stopSelf()
             } else update(ui.value.copy(busy = false, status = AdbAccess.state.value.error.ifBlank { "配对失败；请重新输入当前码" }))
         }
@@ -129,6 +162,7 @@ class AdbPairingService : Service() {
 
     override fun onDestroy() {
         browser?.close()
+        connectBrowser?.close()
         savedEndpoint.edit().clear().apply()
         scope.cancel()
         ui.value = ui.value.copy(active = false, busy = false, port = 0)

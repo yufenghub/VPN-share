@@ -88,7 +88,7 @@ class SessionService : Service() {
                 )
             }
 
-            internalState.update { current -> current.applyOutcome(outcome) }
+            internalState.update { current -> current.applyOutcome(outcome).copy(speed = Traffic()) }
             publishState()
             if (internalState.value.status == UiStatus.CONNECTED) followStatus()
             else finishForegroundSession()
@@ -97,11 +97,26 @@ class SessionService : Service() {
 
     private fun followStatus() {
         val attempt = generation
+        var lastInterface = internalState.value.interfaceName
+        var lastTraffic = internalState.value.traffic
+        var lastSampleMs = android.os.SystemClock.elapsedRealtime()
         statusPoller.follow(
             isConnected = { attempt == generation && internalState.value.status == UiStatus.CONNECTED },
             onStatus = onStatus@ { outcome ->
                 if (attempt != generation) return@onStatus
-                internalState.update { current -> current.applyOutcome(outcome) }
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                internalState.update { current ->
+                    val updated = current.applyOutcome(outcome)
+                    val speed = if (updated.status == UiStatus.CONNECTED && updated.interfaceName == lastInterface) {
+                        Traffic.rate(lastTraffic, updated.traffic, nowMs - lastSampleMs)
+                    } else {
+                        Traffic()
+                    }
+                    lastInterface = updated.interfaceName
+                    lastTraffic = updated.traffic
+                    lastSampleMs = nowMs
+                    updated.copy(speed = speed)
+                }
                 if (internalState.value.status == UiStatus.READY || internalState.value.status == UiStatus.ERROR) {
                     statusPoller.stop()
                     finishForegroundSession()

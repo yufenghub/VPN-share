@@ -20,6 +20,7 @@ data class SessionUiState(
     val clientCount: Int = 0,
 
     val traffic: Traffic = Traffic(),
+    val speed: Traffic = Traffic(),
     val isStopping: Boolean = false,
 ) {
 
@@ -37,6 +38,7 @@ fun SessionUiState.asStopped(): SessionUiState = copy(
     isVpnBypassed = false,
     clientCount = 0,
     traffic = Traffic(),
+    speed = Traffic(),
 )
 
 fun SessionUiState.applyOutcome(outcome: Result<String>): SessionUiState {
@@ -53,17 +55,19 @@ fun SessionUiState.applyOutcome(outcome: Result<String>): SessionUiState {
             isVpnBypassed = false,
             clientCount = 0,
             traffic = Traffic(),
+            speed = Traffic(),
         )
     }
 
     val parsed = runCatching { JSONObject(outcome.getOrDefault("{}")) }.getOrNull()
     val sessionState = parsed?.optString("state").orEmpty()
     val sessionDetail = parsed?.optString("detail").orEmpty()
+    val nextStatus = statusFor(sessionState)
 
     return copy(
         isBusy = false,
         isStopping = false,
-        status = statusFor(sessionState),
+        status = nextStatus,
         detail = sessionDetail,
         interfaceName = parsed?.optString("interface").orEmpty().takeIf { it != "null" }.orEmpty(),
         lastError = if (sessionState == "ERROR") sessionDetail else "",
@@ -75,6 +79,7 @@ fun SessionUiState.applyOutcome(outcome: Result<String>): SessionUiState {
             up = parsed?.optLong("bytesUp") ?: 0,
             down = parsed?.optLong("bytesDown") ?: 0,
         ),
+        speed = if (nextStatus == UiStatus.CONNECTED) speed else Traffic(),
     )
 }
 
