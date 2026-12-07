@@ -36,8 +36,50 @@ object AdbAccess {
     val paired: Boolean get() = preferences.getBoolean("paired_v1", false)
 
     fun initialize() {
-        localState.value = AdbAccessState(paired = paired, busy = paired)
+        val restored = shouldRestoreConnected(
+            paired = paired,
+            savedBootCount = preferences.getInt(KEY_CONNECTED_BOOT, -1),
+            currentBootCount = currentBootCount(),
+            savedContract = preferences.getInt(KEY_CONNECTED_CONTRACT, 0),
+            currentContract = TetherService.CONTRACT_VERSION,
+        )
+        localState.value = AdbAccessState(
+            paired = paired,
+            connected = restored,
+            busy = paired && !restored,
+        )
         if (paired) reconnect()
+    }
+
+    internal fun shouldRestoreConnected(
+        paired: Boolean,
+        savedBootCount: Int,
+        currentBootCount: Int,
+        savedContract: Int,
+        currentContract: Int,
+    ): Boolean = paired && currentBootCount > 0 && savedBootCount == currentBootCount && savedContract == currentContract
+
+    private fun currentBootCount(): Int = runCatching {
+        android.provider.Settings.Global.getInt(
+            App.instance.contentResolver,
+            android.provider.Settings.Global.BOOT_COUNT,
+            -1,
+        )
+    }.getOrDefault(-1)
+
+    private fun persistConnected(connected: Boolean) {
+        val editor = preferences.edit()
+        if (connected) {
+            val bootCount = currentBootCount()
+            if (bootCount > 0) {
+                editor.putInt(KEY_CONNECTED_BOOT, bootCount)
+                    .putInt(KEY_CONNECTED_CONTRACT, TetherService.CONTRACT_VERSION)
+            }
+        } else {
+            editor.remove(KEY_CONNECTED_BOOT)
+                .remove(KEY_CONNECTED_CONTRACT)
+        }
+        editor.apply()
     }
 
     fun cancelReconnect() {
@@ -83,11 +125,13 @@ object AdbAccess {
                 ShellRpc.callCancellable("ping", timeout = 2500).getString("result").toInt() == TetherService.CONTRACT_VERSION
             }.getOrDefault(false)
             if (alive) {
+                persistConnected(true)
                 localState.update { it.copy(paired = paired, connected = true, error = "") }
                 return@withContext true
             }
             if (attempt == 0) delay(200)
         }
+        persistConnected(false)
         localState.update { if (it.busy) it else it.copy(paired = paired, connected = false) }
         false
     }
@@ -140,6 +184,7 @@ object AdbAccess {
         activation.withLock {
             val existing = runCatching { ShellRpc.callCancellable("ping", timeout = 3000).getString("result").toInt() }.getOrNull()
             if (existing == TetherService.CONTRACT_VERSION) {
+                persistConnected(true)
                 localState.value = AdbAccessState(paired = paired, connected = true)
                 return@withLock
             }
@@ -206,12 +251,14 @@ object AdbAccess {
                     }
                 }
                 check(ready) { "本地服务启动失败" }
+                persistConnected(true)
                 localState.value = AdbAccessState(paired = true, connected = true)
             } catch (cancelled: CancellationException) {
                 localState.update { it.copy(paired = paired, busy = false) }
                 throw cancelled
             } catch (failure: Throwable) {
                 android.util.Log.e("VPNShareAdb", "Activation failed", failure)
+                persistConnected(false)
                 localState.value = AdbAccessState(paired = true, error = connectionError(failure))
                 throw failure
             } finally { runCatching { manager?.disconnect() } }
@@ -234,7 +281,10 @@ object AdbAccess {
         }
     }
 
-    fun markDisconnected() { localState.value = localState.value.copy(connected = false) }
+    fun markDisconnected() {
+        persistConnected(false)
+        localState.value = localState.value.copy(connected = false)
+    }
 
     private fun connectionError(failure: Throwable): String = when {
         failure.message?.contains("密钥不可用") == true -> failure.message!!
@@ -244,4 +294,7 @@ object AdbAccess {
         failure is io.github.muntashirakon.adb.AdbPairingRequiredException -> "无线调试授权失效，请重新配对"
         else -> "自动连接失败，请确认系统无线调试已开启后点“连接”"
     }
+
+    private const val KEY_CONNECTED_BOOT = "connected_boot_count"
+    private const val KEY_CONNECTED_CONTRACT = "connected_contract"
 }

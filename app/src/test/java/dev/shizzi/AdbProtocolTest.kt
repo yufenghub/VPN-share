@@ -79,4 +79,11 @@ class AdbProtocolTest {
             assertThrows(Exception::class.java) { AdbIdentityCrypto.open(key, corrupted) }
         }
     }
+    @Test fun `persisted ADB connected state restores only within same boot and contract`() {
+        assertTrue(dev.shizzi.adb.AdbAccess.shouldRestoreConnected(true, 42, 42, 100, 100))
+        assertFalse(dev.shizzi.adb.AdbAccess.shouldRestoreConnected(false, 42, 42, 100, 100))
+        assertFalse(dev.shizzi.adb.AdbAccess.shouldRestoreConnected(true, 41, 42, 100, 100))
+        assertFalse(dev.shizzi.adb.AdbAccess.shouldRestoreConnected(true, 42, 42, 99, 100))
+        assertFalse(dev.shizzi.adb.AdbAccess.shouldRestoreConnected(true, -1, -1, 100, 100))
+    }
 }

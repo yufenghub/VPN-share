@@ -28,7 +28,8 @@ object SessionTile {
                 action = TileAction.STOP,
             )
 
-            shizuku !is ShizukuState.Ready -> needsSetup(shizuku)
+            shizuku is ShizukuState.NotInstalled || shizuku is ShizukuState.PermissionRequired ->
+                needsSetup(shizuku)
 
             session.status == UiStatus.ERROR -> TileRender(
                 state = Tile.STATE_INACTIVE,
@@ -53,7 +54,7 @@ object SessionTile {
 
     private fun describe(shizuku: ShizukuState): String = when (shizuku) {
         ShizukuState.NotInstalled -> "请配对 ADB"
-        ShizukuState.NotRunning -> "请连接 ADB"
+        ShizukuState.NotRunning -> "点按共享"
         ShizukuState.PermissionRequired -> "请配对 ADB"
         is ShizukuState.Ready -> ""
     }

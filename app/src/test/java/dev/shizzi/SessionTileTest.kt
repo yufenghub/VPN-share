@@ -18,14 +18,14 @@ class SessionTileTest {
     }
 
     @Test
-    fun `names the reason shizuku cannot be used`() {
-        val stopped = SessionTile.render(SessionUiState(), ShizukuState.NotRunning, false)
+    fun `starts directly when ADB is paired and only opens setup when unpaired`() {
+        val pairedPending = SessionTile.render(SessionUiState(), ShizukuState.NotRunning, false)
         val ungranted =
             SessionTile.render(SessionUiState(), ShizukuState.PermissionRequired, false)
 
-        assertEquals("请连接 ADB", stopped.subtitle)
-        assertEquals(Tile.STATE_INACTIVE, stopped.state)
-        assertEquals(TileAction.OPEN_APP, stopped.action)
+        assertEquals("点按共享", pairedPending.subtitle)
+        assertEquals(Tile.STATE_INACTIVE, pairedPending.state)
+        assertEquals(TileAction.START, pairedPending.action)
         assertEquals(Tile.STATE_INACTIVE, ungranted.state)
         assertEquals(TileAction.OPEN_APP, ungranted.action)
         assertEquals("请配对 ADB", ungranted.subtitle)
